@@ -39,10 +39,14 @@ func newParsingContext(ctx context.Context, opts *options.TerragruntOptions) *co
 	// PredefinedFunctions take precedence over terragrunt's defaults
 	// (createTerragruntEvalContext copies them last), so these stubs fail
 	// closed: a config that calls them errors out instead of silently
-	// executing commands.
+	// executing commands. get_working_dir is included because its
+	// implementation REPLACES PredefinedFunctions and re-parses the file
+	// with the real function map — a call to it would otherwise bypass
+	// every other stub here.
 	pctx.PredefinedFunctions = map[string]function.Function{
 		config.FuncNameRunCmd:          disabledExecFunction(config.FuncNameRunCmd),
 		config.FuncNameSopsDecryptFile: disabledExecFunction(config.FuncNameSopsDecryptFile),
+		config.FuncNameGetWorkingDir:   disabledExecFunction(config.FuncNameGetWorkingDir),
 	}
 
 	return attachSidecarValues(ctx, pctx)
