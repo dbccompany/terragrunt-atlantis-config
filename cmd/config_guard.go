@@ -14,43 +14,82 @@ import (
 // configExecFunctionNames are the terragrunt config functions that execute
 // external programs. The library engine stubs them during evaluation; the
 // CLI engine cannot (evaluation happens inside the terragrunt binary), so it
-// refuses to invoke terragrunt discovery when any config under the root
-// references them. The --allow-config-command-execution escape hatch restores
-// the previous behaviour for repositories that need it.
+// refuses to invoke terragrunt discovery when any config the binary could
+// read references them. The --allow-config-command-execution escape hatch
+// restores the previous behaviour for repositories that need it.
 var configExecFunctionNames = map[string]bool{
 	"run_cmd":           true,
 	"sops_decrypt_file": true,
 }
 
+// maxScannedConfigBytes caps the size of files the guard reads. Terragrunt
+// configs are small; skipping larger files keeps the whole-repo walk cheap.
+const maxScannedConfigBytes = 1 << 20
+
 var errUnsafeConfigFunction = errors.New("unsafe config function")
 
-// guardConfigTree scans every .hcl file under root and fails generation when
-// one of them references a command-executing config function. Unreadable or
-// unparseable files are left to terragrunt to report on.
+// guardConfigTree scans the repository tree around root and fails generation
+// when any file in it references a command-executing config function.
+//
+// The scan starts at the enclosing git root when root is inside a git
+// working tree: terragrunt include chains and read_terragrunt_config paths
+// are plain file paths and can point anywhere in the checkout — including
+// hidden directories, non-.hcl extensions and directories outside --root.
+// Unreadable, unparseable or oversized files are left to terragrunt to
+// report on.
 func guardConfigTree(root string) error {
+	scanRoot := root
+	if abs, err := filepath.Abs(root); err == nil {
+		if gitRoot := findGitRoot(abs); gitRoot != "" {
+			scanRoot = gitRoot
+		}
+	}
+
 	offender := ""
 	called := ""
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(scanRoot, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		name := d.Name()
 		if d.IsDir() {
-			// Skip VCS, terraform and tooling scratch dirs.
-			if name != "." && strings.HasPrefix(name, ".") {
+			// Never part of a PR: git metadata, and terragrunt's own
+			// generated scratch (contents are copies of dependency configs,
+			// not files terragrunt evaluates during discovery).
+			if name := d.Name(); name == ".git" || name == ".terragrunt-cache" {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !strings.HasSuffix(name, ".hcl") {
+		info, err := d.Info()
+		if err != nil || info.Size() > maxScannedConfigBytes {
 			return nil
 		}
 		raw, err := readFileAsString(path)
 		if err != nil {
 			return nil
 		}
+		suspected := ""
+		for name := range configExecFunctionNames {
+			if strings.Contains(raw, name) {
+				suspected = name
+				break
+			}
+		}
+		if suspected == "" {
+			return nil
+		}
+
+		// HCL parses regardless of file extension, so configs hidden behind
+		// odd names (common.tgconf, files in .tg/, ...) are still caught by
+		// the AST check. Files that are not HCL and not JSON (docs, scripts)
+		// are skipped: terragrunt cannot evaluate them either.
 		file, diags := hclsyntax.ParseConfig([]byte(raw), path, hcl.InitialPos)
 		if diags.HasErrors() {
+			if strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
+				offender = path
+				called = suspected
+				return errUnsafeConfigFunction
+			}
 			return nil
 		}
 		if called = hclBodyExecutesCommands(file.Body.(*hclsyntax.Body)); called != "" {
@@ -63,6 +102,21 @@ func guardConfigTree(root string) error {
 		return fmt.Errorf("config file %q calls %q, which generation refuses to run; pass --allow-config-command-execution to override", offender, called)
 	}
 	return err
+}
+
+// findGitRoot walks up from dir until it finds a .git entry and returns that
+// directory, or "" when dir is not inside a git working tree.
+func findGitRoot(dir string) string {
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
 }
 
 // hclBodyExecutesCommands returns the name of the first command-executing
@@ -108,6 +162,12 @@ func (f *commandFunctionFinder) Exit(node hclsyntax.Node) hcl.Diagnostics { retu
 // variables, for subprocesses that evaluate repository config files. The
 // evaluation itself can execute code from the repository; keeping
 // credentials out of that subprocess limits what such code can reach.
+//
+// Note: this is defense-in-depth, not a boundary. On Linux a child process
+// can read the environment of same-uid ancestors via /proc/<pid>/environ,
+// so it cannot protect against a determined attacker — the guard above is
+// the real protection, and --allow-config-command-execution must only be
+// used on repositories you trust.
 func scrubbedEnv() []string {
 	scrub := func(key string) bool {
 		upper := strings.ToUpper(key)

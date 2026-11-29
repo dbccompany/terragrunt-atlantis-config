@@ -35,22 +35,26 @@ func TestScrubbedEnv(t *testing.T) {
 	}
 }
 
+// writeFixtureFile creates file at rel (relative to root) with content,
+// creating parent directories as needed.
+func writeFixtureFile(t *testing.T, root, rel, content string) string {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestGuardConfigTree(t *testing.T) {
 	root := t.TempDir()
-	writeFile := func(rel, content string) {
-		path := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	writeFile("clean/terragrunt.hcl", `locals { x = "ok" }`)
+	writeFixtureFile(t, root, "clean/terragrunt.hcl", `locals { x = "ok" }`)
 	assert.NoError(t, guardConfigTree(root))
 
-	writeFile("unsafe/terragrunt.hcl", `locals { x = run_cmd("sh", "-c", "true") }`)
+	writeFixtureFile(t, root, "unsafe/terragrunt.hcl", `locals { x = run_cmd("sh", "-c", "true") }`)
 	err := guardConfigTree(root)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "run_cmd")
@@ -58,29 +62,103 @@ func TestGuardConfigTree(t *testing.T) {
 
 	// Nested blocks and attributes count too.
 	nested := t.TempDir()
-	nestedFile := filepath.Join(nested, "terragrunt.hcl")
-	if err := os.WriteFile(nestedFile, []byte(`terraform {
+	writeFixtureFile(t, nested, "terragrunt.hcl", `terraform {
   extra_arguments "x" {
     arguments = [sops_decrypt_file("secrets.yaml")]
   }
 }
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+`)
 	err = guardConfigTree(nested)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "sops_decrypt_file")
 }
 
-func TestGuardConfigTreeIgnoresHiddenDirs(t *testing.T) {
+// Terragrunt reads configs from hidden directories and non-.hcl names when
+// they are referenced by include or read_terragrunt_config; the guard must
+// cover them.
+func TestGuardConfigTreeBypassVariants(t *testing.T) {
+	unsafeLocals := `locals {
+  x = run_cmd("sh", "-c", "true")
+}
+`
+	t.Run("hidden dir via include", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, ".tg/common.hcl", unsafeLocals)
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `include "common" {
+  path = "${get_terragrunt_dir()}/../../.tg/common.hcl"
+}
+
+terraform {
+  source = "."
+}
+`)
+		assert.Error(t, guardConfigTree(root))
+	})
+
+	t.Run("hidden dir via read_terragrunt_config", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, ".tg/common.hcl", unsafeLocals)
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `locals {
+  c = read_terragrunt_config("${get_terragrunt_dir()}/../../.tg/common.hcl")
+}
+
+terraform {
+  source = "."
+}
+`)
+		assert.Error(t, guardConfigTree(root))
+	})
+
+	t.Run("non-hcl extension", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "common.tgconf", unsafeLocals)
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `include "common" {
+  path = "${get_terragrunt_dir()}/../../common.tgconf"
+}
+
+terraform {
+  source = "."
+}
+`)
+		assert.Error(t, guardConfigTree(root))
+	})
+
+	t.Run("json config", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"x": "${run_cmd(\"sh\", \"-c\", \"true\")}"}, "terraform": {"source": "."}}`+"\n")
+		assert.Error(t, guardConfigTree(root))
+	})
+
+	t.Run("outside root inside git repo", func(t *testing.T) {
+		repo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, repo, "evil.hcl", unsafeLocals)
+		writeFixtureFile(t, repo, "live/app/terragrunt.hcl", `include "common" {
+  path = "${get_terragrunt_dir()}/../../../evil.hcl"
+}
+
+terraform {
+  source = "."
+}
+`)
+		err := guardConfigTree(filepath.Join(repo, "live"))
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "evil.hcl")
+	})
+}
+
+func TestGuardConfigTreeSkipsNonHclAndLargeFiles(t *testing.T) {
 	root := t.TempDir()
-	path := filepath.Join(root, ".terragrunt-cache", "terragrunt.hcl")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(`locals { x = run_cmd("sh", "-c", "true") }`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// Docs mentioning the function names are not terragrunt configs.
+	writeFixtureFile(t, root, "README.md", "To run commands see run_cmd and sops_decrypt_file docs.\n")
+	assert.NoError(t, guardConfigTree(root))
+
+	// Oversized files are skipped cheaply.
+	big := strings.Repeat(" ", maxScannedConfigBytes+1024)
+	writeFixtureFile(t, root, "big.hcl", `locals { x = run_cmd("sh", "-c", "true") } `+big)
 	assert.NoError(t, guardConfigTree(root))
 }
 
@@ -95,7 +173,15 @@ func TestCLIEngineRefusesUnsafeConfigFunction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	root := filepath.Join("..", "test_examples_errors", "unsafe_config_function")
+	root := t.TempDir()
+	writeFixtureFile(t, root, "live/app/terragrunt.hcl", `locals {
+  x = run_cmd("echo", "ok")
+}
+
+terraform {
+  source = "."
+}
+`)
 	rootCmd.SetArgs([]string{
 		"generate",
 		"--root", root,
