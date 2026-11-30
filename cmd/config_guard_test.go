@@ -150,16 +150,104 @@ terraform {
 	})
 }
 
-func TestGuardConfigTreeSkipsNonHclAndLargeFiles(t *testing.T) {
+func TestGuardConfigTreeSkipsNonHclFiles(t *testing.T) {
 	root := t.TempDir()
 	// Docs mentioning the function names are not terragrunt configs.
 	writeFixtureFile(t, root, "README.md", "To run commands see run_cmd and sops_decrypt_file docs.\n")
 	assert.NoError(t, guardConfigTree(root))
+}
 
-	// Oversized files are skipped cheaply.
-	big := strings.Repeat(" ", maxScannedConfigBytes+1024)
-	writeFixtureFile(t, root, "big.hcl", `locals { x = run_cmd("sh", "-c", "true") } `+big)
-	assert.NoError(t, guardConfigTree(root))
+// Round-three variants: no size cap, no .terragrunt-cache skip, JSON
+// escapes, symlinks and dependency configs.
+func TestGuardConfigTreeBypassVariants2(t *testing.T) {
+	unsafeLocals := `locals {
+  x = run_cmd("sh", "-c", "true")
+}
+`
+	t.Run("padded past 1 MiB", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", unsafeLocals+
+			"terraform {\n  source = \".\"\n}\n"+
+			strings.Repeat("# padding padding padding padding padding\n", 20000))
+		assert.Error(t, guardConfigTree(root))
+	})
+
+	t.Run("committed .terragrunt-cache", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, ".terragrunt-cache/common.hcl", unsafeLocals)
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `include "common" {
+  path = "${get_terragrunt_dir()}/../../.terragrunt-cache/common.hcl"
+}
+
+terraform {
+  source = "."
+}
+`)
+		assert.Error(t, guardConfigTree(root))
+	})
+
+	t.Run("json escape", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"x": "${\u0072un_cmd(\"sh\", \"-c\", \"true\")}"}, "terraform": {"source": "."}}`+"\n")
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("symlink escaping the checkout", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		writeFixtureFile(t, outside, "common.hcl", unsafeLocals)
+		if err := os.Symlink(outside, filepath.Join(root, "lib")); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `include "common" {
+  path = "${get_terragrunt_dir()}/../../lib/common.hcl"
+}
+
+terraform {
+  source = "."
+}
+`)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
+	})
+
+	t.Run("dependency config in hidden dir", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, ".tg/dep.hcl", `inputs = {
+  x = run_cmd("sh", "-c", "true")
+}
+
+terraform {
+  source = "."
+}
+`)
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `dependency "d" {
+  config_path = "${get_terragrunt_dir()}/../../.tg/dep.hcl"
+}
+
+terraform {
+  source = "."
+}
+`)
+		assert.Error(t, guardConfigTree(root))
+	})
+
+	t.Run("control", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `locals {
+  x = "ok"
+}
+
+terraform {
+  source = "."
+}
+`)
+		assert.NoError(t, guardConfigTree(root))
+	})
 }
 
 // The CLI engine refuses to invoke terragrunt discovery when a config under
