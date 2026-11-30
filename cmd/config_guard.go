@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -22,21 +23,22 @@ var configExecFunctionNames = map[string]bool{
 	"sops_decrypt_file": true,
 }
 
-// maxScannedConfigBytes caps the size of files the guard reads. Terragrunt
-// configs are small; skipping larger files keeps the whole-repo walk cheap.
-const maxScannedConfigBytes = 1 << 20
-
 var errUnsafeConfigFunction = errors.New("unsafe config function")
 
 // guardConfigTree scans the repository tree around root and fails generation
-// when any file in it references a command-executing config function.
+// when any file in it references a command-executing config function, or is
+// a symlink escaping the checkout.
 //
 // The scan starts at the enclosing git root when root is inside a git
-// working tree: terragrunt include chains and read_terragrunt_config paths
-// are plain file paths and can point anywhere in the checkout — including
-// hidden directories, non-.hcl extensions and directories outside --root.
-// Unreadable, unparseable or oversized files are left to terragrunt to
-// report on.
+// working tree: terragrunt include chains, dependency config_paths and
+// read_terragrunt_config paths are plain file paths and can point anywhere
+// in the checkout — including hidden directories, non-.hcl extensions and
+// directories outside --root. Every file is read and every parseable config
+// is checked; there is deliberately no size cap.
+//
+// Known limits: files the checkout references that live OUTSIDE the checkout
+// (for example another checkout in the Atlantis data dir) are not scanned.
+// Mitigations for that residual are documented in SECURITY.md.
 func guardConfigTree(root string) error {
 	scanRoot := root
 	if abs, err := filepath.Abs(root); err == nil {
@@ -46,28 +48,53 @@ func guardConfigTree(root string) error {
 	}
 
 	offender := ""
-	called := ""
+	reason := ""
 	err := filepath.WalkDir(scanRoot, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			// Never part of a PR: git metadata, and terragrunt's own
-			// generated scratch (contents are copies of dependency configs,
-			// not files terragrunt evaluates during discovery).
-			if name := d.Name(); name == ".git" || name == ".terragrunt-cache" {
+			// Git metadata is never part of a pull request. Everything else
+			// is scanned: a PR can commit into gitignored directories
+			// (.terragrunt-cache, .terraform, ...) with git add -f.
+			if d.Name() == ".git" {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		info, err := d.Info()
-		if err != nil || info.Size() > maxScannedConfigBytes {
+		if d.Type()&os.ModeSymlink != 0 {
+			// A committed symlink must not smuggle files from outside the
+			// checkout into the scan blind spot.
+			resolved, resolveErr := filepath.EvalSymlinks(path)
+			if resolveErr != nil || !pathWithin(scanRoot, resolved) {
+				offender = path
+				reason = fmt.Sprintf("is a symlink resolving outside the checkout (%q)", resolved)
+				return errUnsafeConfigFunction
+			}
+			// Inside the checkout: the target is scanned at its real path.
 			return nil
 		}
 		raw, err := readFileAsString(path)
 		if err != nil {
 			return nil
 		}
+
+		// JSON configs are decoded before inspection: JSON escapes (e.g.
+		// \u0072un_cmd) would hide the names from a raw byte scan.
+		if strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
+			if name, hit := jsonConfigExecutesCommands([]byte(raw)); hit {
+				offender = path
+				reason = fmt.Sprintf("calls %q", name)
+				return errUnsafeConfigFunction
+			}
+			return nil
+		}
+
+		// HCL parses regardless of file extension, so configs hidden behind
+		// odd names (common.tgconf, files in .tg/, ...) are still caught by
+		// the AST check. Files that are not HCL (docs, scripts) are skipped:
+		// terragrunt cannot evaluate them either. Function names cannot be
+		// escaped in HCL, so a raw prefilter is exact for non-JSON files.
 		suspected := ""
 		for name := range configExecFunctionNames {
 			if strings.Contains(raw, name) {
@@ -78,30 +105,65 @@ func guardConfigTree(root string) error {
 		if suspected == "" {
 			return nil
 		}
-
-		// HCL parses regardless of file extension, so configs hidden behind
-		// odd names (common.tgconf, files in .tg/, ...) are still caught by
-		// the AST check. Files that are not HCL and not JSON (docs, scripts)
-		// are skipped: terragrunt cannot evaluate them either.
 		file, diags := hclsyntax.ParseConfig([]byte(raw), path, hcl.InitialPos)
 		if diags.HasErrors() {
-			if strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
-				offender = path
-				called = suspected
-				return errUnsafeConfigFunction
-			}
 			return nil
 		}
-		if called = hclBodyExecutesCommands(file.Body.(*hclsyntax.Body)); called != "" {
+		if called := hclBodyExecutesCommands(file.Body.(*hclsyntax.Body)); called != "" {
 			offender = path
+			reason = fmt.Sprintf("calls %q", called)
 			return errUnsafeConfigFunction
 		}
 		return nil
 	})
 	if errors.Is(err, errUnsafeConfigFunction) {
-		return fmt.Errorf("config file %q calls %q, which generation refuses to run; pass --allow-config-command-execution to override", offender, called)
+		return fmt.Errorf("config file %q %s, which generation refuses to run; pass --allow-config-command-execution to override", offender, reason)
 	}
 	return err
+}
+
+// pathWithin reports whether path is scanRoot itself or below it, without
+// following symlinks (both sides are already resolved where it matters).
+func pathWithin(scanRoot, path string) bool {
+	rel, err := filepath.Rel(scanRoot, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// jsonConfigExecutesCommands reports whether any string value in a JSON
+// document (after JSON escaping is decoded) contains a command-executing
+// config function call, and which one.
+func jsonConfigExecutesCommands(raw []byte) (string, bool) {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return "", false
+	}
+	found := ""
+	var walk func(x any) bool
+	walk = func(x any) bool {
+		switch t := x.(type) {
+		case string:
+			for name := range configExecFunctionNames {
+				if strings.Contains(t, name+"(") {
+					found = name
+					return true
+				}
+			}
+		case []any:
+			for _, e := range t {
+				if walk(e) {
+					return true
+				}
+			}
+		case map[string]any:
+			for _, e := range t {
+				if walk(e) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return found, walk(v)
 }
 
 // findGitRoot walks up from dir until it finds a .git entry and returns that
