@@ -1,3 +1,19 @@
+// Security regression tests for GHSA-gwjr-g2cg-6f48 (CVE pending):
+// `generate` must never execute commands from repository configs.
+//
+// Terragrunt evaluates `locals` in every config it parses, and its
+// `run_cmd` / `sops_decrypt_file` functions execute external programs.
+// When `generate` runs as an Atlantis pre-workflow hook, a malicious pull
+// request could place such a call in any terragrunt.hcl and run code with
+// the hook's credentials before review. The library engine stubs these
+// functions during evaluation; the CLI engine guards the whole checkout
+// and refuses to start terragrunt discovery when any config references
+// them (escape hatch: --allow-config-command-execution).
+//
+// Fixture trees are built in t.TempDir() rather than committed to the
+// repo: the guard scans the entire enclosing git checkout, so a committed
+// unsafe fixture would trip the guard for every other CLI test in the
+// suite.
 package cmd
 
 import (
@@ -333,4 +349,49 @@ terraform {
 		"--allow-config-command-execution",
 	})
 	assert.NoError(t, rootCmd.Execute())
+}
+
+// End-to-end regression test for GHSA-gwjr-g2cg-6f48: the malicious
+// run_cmd writes a marker file when executed. After a refused generation
+// the marker must not exist — the command must never actually run.
+func TestUnsafeConfigFunctionNeverRuns(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	t.Setenv("TAC_SECURITY_TEST_MARKER", marker)
+
+	payload := `locals {
+  x = run_cmd("sh", "-c", "echo RAN > ${get_env("TAC_SECURITY_TEST_MARKER")}")
+}
+
+terraform {
+  source = "."
+}
+`
+	run := func(t *testing.T, extra ...string) {
+		_ = os.Remove(marker)
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", payload)
+		args := append([]string{"generate", "--root", root}, extra...)
+		rootCmd.SetArgs(args)
+		if err := rootCmd.Execute(); err == nil {
+			t.Fatal("expected generation to fail on a config that calls run_cmd")
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("run_cmd executed during generation")
+		}
+	}
+
+	t.Run("library engine", func(t *testing.T) {
+		if err := resetForRun(); err != nil {
+			t.Fatal(err)
+		}
+		run(t, "--engine", "library")
+	})
+
+	t.Run("cli engine", func(t *testing.T) {
+		terragruntCLIOrSkip(t)
+		if err := resetForRun(); err != nil {
+			t.Fatal(err)
+		}
+		run(t, "--engine", "cli")
+	})
 }
