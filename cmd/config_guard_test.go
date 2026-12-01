@@ -305,6 +305,79 @@ terraform {
 	assert.NoError(t, rootCmd.Execute())
 }
 
+// Round-four variants: JSON parser alignment with terragrunt.
+func TestGuardConfigTreeBypassVariants3(t *testing.T) {
+	t.Run("json oversized number", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"n": 1e400, "x": "${run_cmd(\"sh\", \"-c\", \"true\")}"}, "terraform": {"source": "."}}`+"\n")
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("json call in object key", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"x": {"${run_cmd(\"sh\", \"-c\", \"true\")}": "v"}}, "terraform": {"source": "."}}`+"\n")
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("json space before paren", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"x": "${run_cmd (\"sh\", \"-c\", \"true\")}"}, "terraform": {"source": "."}}`+"\n")
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("json comment before paren", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"x": "${run_cmd/**/(\"sh\", \"-c\", \"true\")}"}, "terraform": {"source": "."}}`+"\n")
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("uppercase extension parses as HCL", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "common.JSON", `locals {
+  x = run_cmd("sh", "-c", "true")
+}
+`)
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `include "common" {
+  path = "${get_terragrunt_dir()}/../../common.JSON"
+}
+
+terraform {
+  source = "."
+}
+`)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("undecodable json is refused", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json", `{"locals": `)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot be decoded as JSON")
+	})
+
+	t.Run("clean json passes", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"x": "ok"}, "terraform": {"source": "."}}`+"\n")
+		assert.NoError(t, guardConfigTree(root))
+	})
+}
+
 // End-to-end regression test for GHSA-gwjr-g2cg-6f48: the malicious
 // run_cmd writes a marker file when executed. After a refused generation
 // the marker must not exist — the command must never actually run.
