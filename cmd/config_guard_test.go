@@ -5,10 +5,9 @@
 // `run_cmd` / `sops_decrypt_file` functions execute external programs.
 // When `generate` runs as an Atlantis pre-workflow hook, a malicious pull
 // request could place such a call in any terragrunt.hcl and run code with
-// the hook's credentials before review. The library engine stubs these
-// functions during evaluation; the CLI engine guards the whole checkout
-// and refuses to start terragrunt discovery when any config references
-// them (escape hatch: --allow-config-command-execution).
+// the hook's credentials before review. The engine guards the whole
+// checkout and refuses to start terragrunt discovery when any config
+// references them (escape hatch: --allow-config-command-execution).
 //
 // Fixture trees are built in t.TempDir() rather than committed to the
 // repo: the guard scans the entire enclosing git checkout, so a committed
@@ -267,6 +266,119 @@ terraform {
 	})
 }
 
+// The CLI engine refuses to invoke terragrunt discovery when a config under
+// the root references a command-executing function, unless the escape hatch
+// is passed.
+func TestCLIEngineRefusesUnsafeConfigFunction(t *testing.T) {
+	terragruntCLIOrSkip(t)
+
+	err := resetForRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	writeFixtureFile(t, root, "live/app/terragrunt.hcl", `locals {
+  x = run_cmd("echo", "ok")
+}
+
+terraform {
+  source = "."
+}
+`)
+	rootCmd.SetArgs([]string{
+		"generate",
+		"--engine", "cli",
+		"--root", root,
+	})
+	err = rootCmd.Execute()
+	if err == nil {
+		t.Fatal("expected generation to refuse a config that calls run_cmd")
+	}
+	assert.Contains(t, err.Error(), "refuses to run")
+
+	rootCmd.SetArgs([]string{
+		"generate",
+		"--engine", "cli",
+		"--root", root,
+		"--allow-config-command-execution",
+	})
+	assert.NoError(t, rootCmd.Execute())
+}
+
+// Round-four variants: JSON parser alignment with terragrunt.
+func TestGuardConfigTreeBypassVariants3(t *testing.T) {
+	t.Run("json oversized number", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"n": 1e400, "x": "${run_cmd(\"sh\", \"-c\", \"true\")}"}, "terraform": {"source": "."}}`+"\n")
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("json call in object key", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"x": {"${run_cmd(\"sh\", \"-c\", \"true\")}": "v"}}, "terraform": {"source": "."}}`+"\n")
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("json space before paren", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"x": "${run_cmd (\"sh\", \"-c\", \"true\")}"}, "terraform": {"source": "."}}`+"\n")
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("json comment before paren", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"x": "${run_cmd/**/(\"sh\", \"-c\", \"true\")}"}, "terraform": {"source": "."}}`+"\n")
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("uppercase extension parses as HCL", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "common.JSON", `locals {
+  x = run_cmd("sh", "-c", "true")
+}
+`)
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `include "common" {
+  path = "${get_terragrunt_dir()}/../../common.JSON"
+}
+
+terraform {
+  source = "."
+}
+`)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("undecodable json is refused", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json", `{"locals": `)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot be decoded as JSON")
+	})
+
+	t.Run("clean json passes", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+			`{"locals": {"x": "ok"}, "terraform": {"source": "."}}`+"\n")
+		assert.NoError(t, guardConfigTree(root))
+	})
+}
+
 // The library engine must refuse to evaluate command-executing config
 // functions rather than executing them — including get_working_dir, whose
 // implementation re-parses the file with the real function map.
@@ -311,46 +423,6 @@ terraform {
 	}
 }
 
-// The CLI engine refuses to invoke terragrunt discovery when a config under
-// the root references a command-executing function, unless the escape hatch
-// is passed.
-func TestCLIEngineRefusesUnsafeConfigFunction(t *testing.T) {
-	terragruntCLIOrSkip(t)
-
-	err := resetForRun()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	root := t.TempDir()
-	writeFixtureFile(t, root, "live/app/terragrunt.hcl", `locals {
-  x = run_cmd("echo", "ok")
-}
-
-terraform {
-  source = "."
-}
-`)
-	rootCmd.SetArgs([]string{
-		"generate",
-		"--engine", "cli",
-		"--root", root,
-	})
-	err = rootCmd.Execute()
-	if err == nil {
-		t.Fatal("expected generation to refuse a config that calls run_cmd")
-	}
-	assert.Contains(t, err.Error(), "refuses to run")
-
-	rootCmd.SetArgs([]string{
-		"generate",
-		"--engine", "cli",
-		"--root", root,
-		"--allow-config-command-execution",
-	})
-	assert.NoError(t, rootCmd.Execute())
-}
-
 // End-to-end regression test for GHSA-gwjr-g2cg-6f48: the malicious
 // run_cmd writes a marker file when executed. After a refused generation
 // the marker must not exist — the command must never actually run.
@@ -379,13 +451,6 @@ terraform {
 			t.Fatal("run_cmd executed during generation")
 		}
 	}
-
-	t.Run("library engine", func(t *testing.T) {
-		if err := resetForRun(); err != nil {
-			t.Fatal(err)
-		}
-		run(t, "--engine", "library")
-	})
 
 	t.Run("cli engine", func(t *testing.T) {
 		terragruntCLIOrSkip(t)

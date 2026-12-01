@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -79,12 +80,12 @@ func guardConfigTree(root string) error {
 			return nil
 		}
 
-		// JSON configs are decoded before inspection: JSON escapes (e.g.
-		// \u0072un_cmd) would hide the names from a raw byte scan.
-		if strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
-			if name, hit := jsonConfigExecutesCommands([]byte(raw)); hit {
+		// Terragrunt treats exactly ".json" (case-sensitive) as JSON config;
+		// anything else — including common.JSON — parses as native HCL.
+		if filepath.Ext(d.Name()) == ".json" {
+			if _, jReason := jsonConfigExecutesCommands([]byte(raw), path); jReason != "" {
 				offender = path
-				reason = fmt.Sprintf("calls %q", name)
+				reason = jReason
 				return errUnsafeConfigFunction
 			}
 			return nil
@@ -129,22 +130,40 @@ func pathWithin(scanRoot, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// jsonConfigExecutesCommands reports whether any string value in a JSON
-// document (after JSON escaping is decoded) contains a command-executing
-// config function call, and which one.
-func jsonConfigExecutesCommands(raw []byte) (string, bool) {
+// jsonConfigExecutesCommands reports whether any object key or string value
+// in a JSON config references a command-executing config function, and which
+// one. Keys and values are parsed as HCL templates — HCL evaluates both, and
+// template syntax tolerates whitespace and comments that substring checks
+// would miss. Decoding uses UseNumber so oversized numbers (which HCL JSON
+// reads fine) don't abort the decode; a file that does not decode at all is
+// refused, since HCL may still be able to read it.
+func jsonConfigExecutesCommands(raw []byte, path string) (string, string) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return "", false
+	if err := dec.Decode(&v); err != nil {
+		return "", "cannot be decoded as JSON"
 	}
 	found := ""
 	var walk func(x any) bool
+	check := func(s string) bool {
+		expr, diags := hclsyntax.ParseTemplate([]byte(s), path, hcl.InitialPos)
+		if diags.HasErrors() {
+			return false
+		}
+		if name := exprExecutesCommands(expr); name != "" {
+			found = name
+			return true
+		}
+		return false
+	}
 	walk = func(x any) bool {
 		switch t := x.(type) {
 		case string:
-			for name := range configExecFunctionNames {
-				if strings.Contains(t, name+"(") {
-					found = name
+			return check(t)
+		case map[string]any:
+			for k, v := range t {
+				if check(k) || walk(v) {
 					return true
 				}
 			}
@@ -154,16 +173,13 @@ func jsonConfigExecutesCommands(raw []byte) (string, bool) {
 					return true
 				}
 			}
-		case map[string]any:
-			for _, e := range t {
-				if walk(e) {
-					return true
-				}
-			}
 		}
 		return false
 	}
-	return found, walk(v)
+	if walk(v) {
+		return found, fmt.Sprintf("calls %q", found)
+	}
+	return "", ""
 }
 
 // findGitRoot walks up from dir until it finds a .git entry and returns that
