@@ -778,6 +778,8 @@ func generateProjectsWithCLIEngine(root string) ([]AtlantisProject, error) {
 		if err := guardConfigTree(root); err != nil {
 			return nil, err
 		}
+	} else {
+		log.Warn("--allow-config-command-execution: repository config code runs with this process's credentials and can read its environment (e.g. via /proc/<pid>/environ); use only on trusted repositories")
 	}
 
 	bin, err := locateTerragruntCLI()

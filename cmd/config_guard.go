@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,9 +16,9 @@ import (
 // configExecFunctionNames are the terragrunt config functions that execute
 // external programs. The library engine stubs them during evaluation; the
 // CLI engine cannot (evaluation happens inside the terragrunt binary), so it
-// refuses to invoke terragrunt discovery when any config under the root
-// references them. The --allow-config-command-execution escape hatch restores
-// the previous behaviour for repositories that need it.
+// refuses to invoke terragrunt discovery when any config the binary could
+// read references them. The --allow-config-command-execution escape hatch
+// restores the previous behaviour for repositories that need it.
 var configExecFunctionNames = map[string]bool{
 	"run_cmd":           true,
 	"sops_decrypt_file": true,
@@ -24,45 +26,175 @@ var configExecFunctionNames = map[string]bool{
 
 var errUnsafeConfigFunction = errors.New("unsafe config function")
 
-// guardConfigTree scans every .hcl file under root and fails generation when
-// one of them references a command-executing config function. Unreadable or
-// unparseable files are left to terragrunt to report on.
+// guardConfigTree scans the repository tree around root and fails generation
+// when any file in it references a command-executing config function, or is
+// a symlink escaping the checkout.
+//
+// The scan starts at the enclosing git root when root is inside a git
+// working tree: terragrunt include chains, dependency config_paths and
+// read_terragrunt_config paths are plain file paths and can point anywhere
+// in the checkout — including hidden directories, non-.hcl extensions and
+// directories outside --root. Every file is read and every parseable config
+// is checked; there is deliberately no size cap.
+//
+// Known limits: files the checkout references that live OUTSIDE the checkout
+// (for example another checkout in the Atlantis data dir) are not scanned.
+// Mitigations for that residual are documented in SECURITY.md.
 func guardConfigTree(root string) error {
+	scanRoot := root
+	if abs, err := filepath.Abs(root); err == nil {
+		if gitRoot := findGitRoot(abs); gitRoot != "" {
+			scanRoot = gitRoot
+		}
+	}
+
 	offender := ""
-	called := ""
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+	reason := ""
+	err := filepath.WalkDir(scanRoot, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		name := d.Name()
 		if d.IsDir() {
-			// Skip VCS, terraform and tooling scratch dirs.
-			if name != "." && strings.HasPrefix(name, ".") {
+			// Git metadata is never part of a pull request. Everything else
+			// is scanned: a PR can commit into gitignored directories
+			// (.terragrunt-cache, .terraform, ...) with git add -f.
+			if d.Name() == ".git" {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !strings.HasSuffix(name, ".hcl") {
+		if d.Type()&os.ModeSymlink != 0 {
+			// A committed symlink must not smuggle files from outside the
+			// checkout into the scan blind spot.
+			resolved, resolveErr := filepath.EvalSymlinks(path)
+			if resolveErr != nil || !pathWithin(scanRoot, resolved) {
+				offender = path
+				reason = fmt.Sprintf("is a symlink resolving outside the checkout (%q)", resolved)
+				return errUnsafeConfigFunction
+			}
+			// Inside the checkout: the target is scanned at its real path.
 			return nil
 		}
 		raw, err := readFileAsString(path)
 		if err != nil {
 			return nil
 		}
+
+		// Terragrunt treats exactly ".json" (case-sensitive) as JSON config;
+		// anything else — including common.JSON — parses as native HCL.
+		if filepath.Ext(d.Name()) == ".json" {
+			if _, jReason := jsonConfigExecutesCommands([]byte(raw), path); jReason != "" {
+				offender = path
+				reason = jReason
+				return errUnsafeConfigFunction
+			}
+			return nil
+		}
+
+		// HCL parses regardless of file extension, so configs hidden behind
+		// odd names (common.tgconf, files in .tg/, ...) are still caught by
+		// the AST check. Files that are not HCL (docs, scripts) are skipped:
+		// terragrunt cannot evaluate them either. Function names cannot be
+		// escaped in HCL, so a raw prefilter is exact for non-JSON files.
+		suspected := ""
+		for name := range configExecFunctionNames {
+			if strings.Contains(raw, name) {
+				suspected = name
+				break
+			}
+		}
+		if suspected == "" {
+			return nil
+		}
 		file, diags := hclsyntax.ParseConfig([]byte(raw), path, hcl.InitialPos)
 		if diags.HasErrors() {
 			return nil
 		}
-		if called = hclBodyExecutesCommands(file.Body.(*hclsyntax.Body)); called != "" {
+		if called := hclBodyExecutesCommands(file.Body.(*hclsyntax.Body)); called != "" {
 			offender = path
+			reason = fmt.Sprintf("calls %q", called)
 			return errUnsafeConfigFunction
 		}
 		return nil
 	})
 	if errors.Is(err, errUnsafeConfigFunction) {
-		return fmt.Errorf("config file %q calls %q, which generation refuses to run; pass --allow-config-command-execution to override", offender, called)
+		return fmt.Errorf("config file %q %s, which generation refuses to run; pass --allow-config-command-execution to override", offender, reason)
 	}
 	return err
+}
+
+// pathWithin reports whether path is scanRoot itself or below it, without
+// following symlinks (both sides are already resolved where it matters).
+func pathWithin(scanRoot, path string) bool {
+	rel, err := filepath.Rel(scanRoot, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// jsonConfigExecutesCommands reports whether any object key or string value
+// in a JSON config references a command-executing config function, and which
+// one. Keys and values are parsed as HCL templates — HCL evaluates both, and
+// template syntax tolerates whitespace and comments that substring checks
+// would miss. Decoding uses UseNumber so oversized numbers (which HCL JSON
+// reads fine) don't abort the decode; a file that does not decode at all is
+// refused, since HCL may still be able to read it.
+func jsonConfigExecutesCommands(raw []byte, path string) (string, string) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return "", "cannot be decoded as JSON"
+	}
+	found := ""
+	var walk func(x any) bool
+	check := func(s string) bool {
+		expr, diags := hclsyntax.ParseTemplate([]byte(s), path, hcl.InitialPos)
+		if diags.HasErrors() {
+			return false
+		}
+		if name := exprExecutesCommands(expr); name != "" {
+			found = name
+			return true
+		}
+		return false
+	}
+	walk = func(x any) bool {
+		switch t := x.(type) {
+		case string:
+			return check(t)
+		case map[string]any:
+			for k, v := range t {
+				if check(k) || walk(v) {
+					return true
+				}
+			}
+		case []any:
+			for _, e := range t {
+				if walk(e) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if walk(v) {
+		return found, fmt.Sprintf("calls %q", found)
+	}
+	return "", ""
+}
+
+// findGitRoot walks up from dir until it finds a .git entry and returns that
+// directory, or "" when dir is not inside a git working tree.
+func findGitRoot(dir string) string {
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
 }
 
 // hclBodyExecutesCommands returns the name of the first command-executing
@@ -108,6 +240,12 @@ func (f *commandFunctionFinder) Exit(node hclsyntax.Node) hcl.Diagnostics { retu
 // variables, for subprocesses that evaluate repository config files. The
 // evaluation itself can execute code from the repository; keeping
 // credentials out of that subprocess limits what such code can reach.
+//
+// Note: this is defense-in-depth, not a boundary. On Linux a child process
+// can read the environment of same-uid ancestors via /proc/<pid>/environ,
+// so it cannot protect against a determined attacker — the guard above is
+// the real protection, and --allow-config-command-execution must only be
+// used on repositories you trust.
 func scrubbedEnv() []string {
 	scrub := func(key string) bool {
 		upper := strings.ToUpper(key)
