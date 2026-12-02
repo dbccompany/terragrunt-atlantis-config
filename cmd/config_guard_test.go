@@ -494,3 +494,71 @@ terraform {
 		run(t, "--engine", "cli")
 	})
 }
+
+// The escape hatch is an explicit, warned opt-out of the GHSA protection:
+// with --allow-config-command-execution generation succeeds, the command
+// really executes (marker appears) and the warning is logged. Without the
+// flag the same config is refused and the marker is never written.
+func TestUnsafeConfigFunctionRunsOnlyWithEscapeHatch(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	t.Setenv("TAC_SECURITY_TEST_MARKER", marker)
+
+	payload := `locals {
+  x = run_cmd("sh", "-c", "echo RAN > ${get_env("TAC_SECURITY_TEST_MARKER")}")
+}
+
+terraform {
+  source = "."
+}
+`
+	var buf strings.Builder
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+
+	runRefused := func(t *testing.T, extra ...string) {
+		_ = os.Remove(marker)
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", payload)
+		args := append([]string{"generate", "--root", root}, extra...)
+		rootCmd.SetArgs(args)
+		if err := rootCmd.Execute(); err == nil {
+			t.Fatal("expected generation to refuse a config that calls run_cmd")
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("run_cmd executed without the escape hatch")
+		}
+	}
+
+	runAllowed := func(t *testing.T, extra ...string) {
+		buf.Reset()
+		_ = os.Remove(marker)
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", payload)
+		args := append([]string{"generate", "--root", root, "--allow-config-command-execution"}, extra...)
+		rootCmd.SetArgs(args)
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("expected generation to succeed with the escape hatch: %v", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatal("escape hatch did not restore run_cmd execution")
+		}
+		assert.Contains(t, buf.String(), "--allow-config-command-execution")
+	}
+
+	t.Run("library engine", func(t *testing.T) {
+		if err := resetForRun(); err != nil {
+			t.Fatal(err)
+		}
+		runRefused(t, "--engine", "library")
+		runAllowed(t, "--engine", "library")
+	})
+
+	t.Run("cli engine", func(t *testing.T) {
+		terragruntCLIOrSkip(t)
+		if err := resetForRun(); err != nil {
+			t.Fatal(err)
+		}
+		runRefused(t, "--engine", "cli")
+		runAllowed(t, "--engine", "cli")
+	})
+}
