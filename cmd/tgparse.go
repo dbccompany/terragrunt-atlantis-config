@@ -35,6 +35,11 @@ func quietTerragruntLogger() log.Logger {
 func newParsingContext(ctx context.Context, opts *options.TerragruntOptions) *config.ParsingContext {
 	_, pctx := config.NewParsingContext(ctx, quietTerragruntLogger(), opts)
 
+	// The escape hatch restores pre-v1.26.3 evaluation for trusted repos.
+	if allowConfigCommandExecution {
+		return attachSidecarValues(ctx, pctx)
+	}
+
 	// Command-executing config functions must never run during generation.
 	// PredefinedFunctions take precedence over terragrunt's defaults
 	// (createTerragruntEvalContext copies them last), so these stubs fail
