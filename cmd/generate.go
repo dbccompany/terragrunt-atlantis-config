@@ -836,6 +836,9 @@ func main(cmd *cobra.Command, args []string) error {
 	resolvedEngine := resolveEngine(gitRoot)
 	if resolvedEngine == engineLibrary {
 		warnLibraryEngineDeprecation()
+		if allowConfigCommandExecution {
+			log.Warn(allowConfigCommandExecutionWarning)
+		}
 	}
 	if enableStacks {
 		warnStacksDeprecation()

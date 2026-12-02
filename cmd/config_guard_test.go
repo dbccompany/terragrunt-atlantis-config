@@ -423,6 +423,40 @@ terraform {
 	}
 }
 
+// The escape hatch must apply to the library engine too, so trusted repos
+// that evaluate run_cmd in locals keep generating every project.
+func TestLibraryEngineAllowConfigCommandExecution(t *testing.T) {
+	err := resetForRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	outputFile := filepath.Join(t.TempDir(), "atlantis.yaml")
+	writeFixtureFile(t, root, "live/app/terragrunt.hcl", `locals {
+  x = run_cmd("echo", "ok")
+}
+
+terraform {
+  source = "."
+}
+`)
+	rootCmd.SetArgs([]string{
+		"generate",
+		"--engine", "library",
+		"--root", root,
+		"--output", outputFile,
+		"--allow-config-command-execution",
+	})
+	assert.NoError(t, rootCmd.Execute())
+
+	out, err := os.ReadFile(outputFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Contains(t, string(out), "dir: live/app")
+}
+
 // End-to-end regression test for GHSA-gwjr-g2cg-6f48: the malicious
 // run_cmd writes a marker file when executed. After a refused generation
 // the marker must not exist — the command must never actually run.
