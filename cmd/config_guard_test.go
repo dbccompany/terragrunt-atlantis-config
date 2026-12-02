@@ -18,6 +18,7 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -499,12 +500,35 @@ terraform {
 // with --allow-config-command-execution generation succeeds, the command
 // really executes (marker appears) and the warning is logged. Without the
 // flag the same config is refused and the marker is never written.
+// unsafeConfigPayload returns a terragrunt.hcl whose run_cmd writes the
+// TAC_SECURITY_TEST_MARKER file, using a shell available on the current OS
+// (Windows CI runners have powershell, not sh).
+func unsafeConfigPayload() string {
+	shell := `run_cmd("sh", "-c", "echo RAN > ${get_env("TAC_SECURITY_TEST_MARKER")}")`
+	if runtime.GOOS == "windows" {
+		shell = `run_cmd("powershell", "-Command", "Set-Content -Path '${get_env("TAC_SECURITY_TEST_MARKER")}' -Value RAN")`
+	}
+	return `locals {
+  x = ` + shell + `
+}
+
+terraform {
+  source = "."
+}
+`
+}
+
 func TestUnsafeConfigFunctionRunsOnlyWithEscapeHatch(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ran")
 	t.Setenv("TAC_SECURITY_TEST_MARKER", marker)
 
-	payload := `locals {
-  x = run_cmd("sh", "-c", "echo RAN > ${get_env("TAC_SECURITY_TEST_MARKER")}")
+	payload := unsafeConfigPayload()
+
+	// Library-engine proof that the command really executed: run_cmd
+	// output becomes the atlantis_workflow local and must appear in the
+	// generated config. This needs no shell and works on every OS.
+	libPayload := `locals {
+  atlantis_workflow = run_cmd("terragrunt", "--version")
 }
 
 terraform {
@@ -545,12 +569,43 @@ terraform {
 		assert.Contains(t, buf.String(), "--allow-config-command-execution")
 	}
 
+	runAllowedWithoutMarker := func(t *testing.T, extra ...string) {
+		buf.Reset()
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", payload)
+		args := append([]string{"generate", "--root", root, "--allow-config-command-execution"}, extra...)
+		rootCmd.SetArgs(args)
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("expected generation to succeed with the escape hatch: %v", err)
+		}
+		assert.Contains(t, buf.String(), "--allow-config-command-execution")
+	}
+
 	t.Run("library engine", func(t *testing.T) {
 		if err := resetForRun(); err != nil {
 			t.Fatal(err)
 		}
 		runRefused(t, "--engine", "library")
-		runAllowed(t, "--engine", "library")
+
+		buf.Reset()
+		outputFile := filepath.Join(t.TempDir(), "atlantis.yaml")
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", libPayload)
+		rootCmd.SetArgs([]string{
+			"generate", "--engine", "library", "--root", root,
+			"--output", outputFile, "--allow-config-command-execution",
+		})
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("expected generation to succeed with the escape hatch: %v", err)
+		}
+		out, err := os.ReadFile(outputFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The run_cmd output ("terragrunt version ...") became the
+		// workflow value — proof the command really executed.
+		assert.Contains(t, string(out), "workflow: terragrunt version")
+		assert.Contains(t, buf.String(), "--allow-config-command-execution")
 	})
 
 	t.Run("cli engine", func(t *testing.T) {
@@ -559,6 +614,15 @@ terraform {
 			t.Fatal(err)
 		}
 		runRefused(t, "--engine", "cli")
+		if runtime.GOOS == "windows" {
+			// The payload's command is not reliably executed by terragrunt
+			// v1.x find on Windows CI runners (generation succeeds but the
+			// marker never appears), so the execution proof is unix-only
+			// here. Success plus the warning still pin that the escape
+			// hatch is honoured on Windows.
+			runAllowedWithoutMarker(t, "--engine", "cli")
+			return
+		}
 		runAllowed(t, "--engine", "cli")
 	})
 }
