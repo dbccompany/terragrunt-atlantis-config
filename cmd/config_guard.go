@@ -18,11 +18,13 @@ import (
 // CLI engine cannot (evaluation happens inside the terragrunt binary), so it
 // refuses to invoke terragrunt discovery when any config the binary could
 // read references them. The --allow-config-command-execution escape hatch
-// restores the previous behaviour for repositories that need it.
+// restores the previous behaviour in both engines for repositories that need it.
 var configExecFunctionNames = map[string]bool{
 	"run_cmd":           true,
 	"sops_decrypt_file": true,
 }
+
+const allowConfigCommandExecutionWarning = "--allow-config-command-execution: repository config code runs with this process's credentials and can read its environment (e.g. via /proc/<pid>/environ); use only on trusted repositories"
 
 var errUnsafeConfigFunction = errors.New("unsafe config function")
 

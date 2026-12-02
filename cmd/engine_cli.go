@@ -793,6 +793,17 @@ func generateProjectsWithCLIEngine(root string) ([]AtlantisProject, error) {
 		log.Warn("--allow-config-command-execution: repository config code runs with this process's credentials and can read its environment (e.g. via /proc/<pid>/environ); use only on trusted repositories")
 	}
 
+	// Refuse before invoking terragrunt: discovery evaluates repository
+	// config files, and command-executing functions in them must not run
+	// during generation unless the operator explicitly allows it.
+	if !allowConfigCommandExecution {
+		if err := guardConfigTree(root); err != nil {
+			return nil, err
+		}
+	} else {
+		log.Warn(allowConfigCommandExecutionWarning)
+	}
+
 	bin, err := locateTerragruntCLI()
 	if err != nil {
 		return nil, err
