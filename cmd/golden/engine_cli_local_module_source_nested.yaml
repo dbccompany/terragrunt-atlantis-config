@@ -7,7 +7,7 @@ projects:
     when_modified:
     - '*.hcl'
     - '*.tf*'
-    - ../../modules/app/main.tf
+    - ../../modules/app/*.tf*
     - ../../modules/waf/*.tf*
     - ../../modules/waf/rules/*.tf*
     - ../../root.hcl
