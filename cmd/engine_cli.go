@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -261,9 +262,27 @@ func componentWatchFiles(c cliComponent, componentDir string) []string {
 				continue
 			}
 		}
+		// A module file is watched through its directory: when a pull request
+		// only deletes or renames a module file, the regenerated list no
+		// longer names it, so an exact watch would plan nothing.
+		if glob := moduleDirGlob(entry); glob != "" {
+			entry = glob
+		}
 		watch = append(watch, entry)
 	}
 	return watch
+}
+
+// moduleDirGlob returns the directory glob (like the library engine's
+// `<module>/*.tf*`) for a Terraform or OpenTofu file entry, or "" otherwise.
+func moduleDirGlob(entry string) string {
+	dir, base := path.Split(entry)
+	for _, pattern := range []string{"*.tf*", "*.tofu*"} {
+		if ok, _ := path.Match(pattern, base); ok {
+			return dir + pattern
+		}
+	}
+	return ""
 }
 
 // isProjectCandidate statically decides whether a config file could be a

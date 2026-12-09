@@ -113,6 +113,28 @@ func TestComponentWatchFiles(t *testing.T) {
 	}
 }
 
+// Module files are watched through their directory, so a pull request that
+// only deletes or renames a module file still plans the unit.
+func TestComponentWatchFilesModuleDirGlob(t *testing.T) {
+	unit := cliComponent{
+		Type: "unit",
+		Path: "live/app",
+		Reading: []string{
+			"live/app/terragrunt.hcl",
+			"live/root.hcl",
+			"modules/app/main.tf",
+			"modules/app/variables.tf",
+			"modules/app/sub/policy.tf.json",
+			"modules/tofu/main.tofu",
+		},
+	}
+	got := uniqueStrings(componentWatchFiles(unit, "live/app"))
+	want := []string{"*.hcl", "*.tf*", "../root.hcl", "../../modules/app/*.tf*", "../../modules/app/sub/*.tf*", "../../modules/tofu/*.tofu*"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("want %v, got %v", want, got)
+	}
+}
+
 func TestStackLocalSourceDirs(t *testing.T) {
 	root := "../test_examples/stacks_nested"
 	dirs := stackLocalSourceDirs(root+"/live/prod/terragrunt.stack.hcl", root)
