@@ -1,0 +1,15 @@
+automerge: false
+parallel_apply: true
+parallel_plan: true
+projects:
+- autoplan:
+    enabled: false
+    when_modified:
+    - '*.hcl'
+    - '*.tf*'
+    - ../../modules/app/main.tf
+    - ../../modules/waf/*.tf*
+    - ../../modules/waf/rules/*.tf*
+    - ../../root.hcl
+  dir: live/app
+version: 3

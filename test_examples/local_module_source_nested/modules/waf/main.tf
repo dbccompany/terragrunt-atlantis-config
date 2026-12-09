@@ -1,0 +1,3 @@
+module "rules" {
+  source = "./rules"
+}

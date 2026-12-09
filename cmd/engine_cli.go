@@ -393,6 +393,42 @@ func stackLocalSourceDirs(stackFile string, root string) []string {
 	return dirs
 }
 
+// nestedLocalModuleWatch watches the local modules that the component's
+// Terraform code calls, recursively, like the library engine does.
+// `terragrunt find --reading` reports the files of the module directory a unit
+// sources, but not those of the modules called from its .tf files (for example
+// `module "waf" { source = "../waf" }`), so without this a change to such a
+// module would plan nothing. The component directory itself is scanned too,
+// for .tf files that live next to terragrunt.hcl.
+func nestedLocalModuleWatch(root string, c cliComponent) []string {
+	if c.Type == "stack" {
+		// Stacks already watch their whole subtree and their unit sources.
+		return nil
+	}
+	componentDir := filepath.Join(root, c.Path)
+	dirs := map[string]bool{componentDir: true}
+	for _, r := range c.Reading {
+		if ok, _ := filepath.Match("*.tf*", filepath.Base(r)); ok {
+			dirs[filepath.Join(root, filepath.Dir(r))] = true
+		}
+	}
+
+	var watch []string
+	for dir := range dirs {
+		globs, err := parseTerraformLocalModuleSource(dir)
+		if err != nil {
+			// The module itself is still watched through the reported files;
+			// only its nested modules are missed.
+			log.Warnf("cli engine: could not read local module calls in %s: %v", dir, err)
+			continue
+		}
+		for _, g := range globs {
+			watch = append(watch, watchEntryForPath(componentDir, g))
+		}
+	}
+	return watch
+}
+
 // watchEntryForPath renders one known file path (relative to the discovery
 // root) as a when_modified entry relative to the component's directory.
 func watchEntryForPath(componentDir, filePath string) string {
@@ -640,6 +676,7 @@ func cliEngineProjects(components []cliComponent, root string) ([]AtlantisProjec
 		}
 
 		watch := componentWatchFiles(c, c.Path)
+		watch = append(watch, nestedLocalModuleWatch(root, c)...)
 		if !ignoreDependencyBlocks {
 			watch = append(watch, dependencyWatchDirs(c.Path, depGraph[c.Path], !disableWatchAncestorDependenciesRecursively, readingByPath)...)
 		}
