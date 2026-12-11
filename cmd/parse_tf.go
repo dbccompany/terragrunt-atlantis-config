@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"errors"
+	"maps"
+	"path/filepath"
 	"strings"
 
 	"github.com/hashicorp/terraform-config-inspect/tfconfig"
@@ -15,9 +17,20 @@ var localModuleSourcePrefixes = []string{
 }
 
 func parseTerraformLocalModuleSource(path string) ([]string, error) {
-	// Try OpenTofu-aware parsing first
-	sources, err := parseTerraformLocalModuleSourceOpenTofu(path)
+	return parseLocalModuleSources(path, map[string]bool{filepath.Clean(path): true})
+}
+
+// parseLocalModuleSources returns the globs of the local modules called from
+// path, recursively. visited holds the module directories already walked, so
+// a cyclic module graph (invalid Terraform, but the files can exist before
+// init) ends instead of overflowing the stack.
+func parseLocalModuleSources(path string, visited map[string]bool) ([]string, error) {
+	// Try OpenTofu-aware parsing first. It works on a copy of visited so that
+	// directories it marks before failing are still walked by the fallback.
+	attempt := maps.Clone(visited)
+	sources, err := parseTerraformLocalModuleSourceOpenTofu(path, attempt)
 	if err == nil {
+		maps.Copy(visited, attempt)
 		return sources, nil
 	}
 
@@ -38,9 +51,13 @@ func parseTerraformLocalModuleSource(path string) ([]string, error) {
 				continue
 			}
 			sourceMap[modulePathGlob] = true
+			if visited[modulePath] {
+				continue
+			}
+			visited[modulePath] = true
 
 			// find local module source recursively
-			subSources, err := parseTerraformLocalModuleSource(modulePath)
+			subSources, err := parseLocalModuleSources(modulePath, visited)
 			if err != nil {
 				return nil, err
 			}
