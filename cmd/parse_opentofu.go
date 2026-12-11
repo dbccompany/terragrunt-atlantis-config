@@ -84,7 +84,7 @@ func parseOpenTofuProviderRef(traversal hcl.Traversal) (OpenTofuProviderRef, hcl
 }
 
 // parseTerraformLocalModuleSourceOpenTofu is a modified version that handles OpenTofu syntax
-func parseTerraformLocalModuleSourceOpenTofu(path string) ([]string, error) {
+func parseTerraformLocalModuleSourceOpenTofu(path string, visited map[string]bool) ([]string, error) {
 	// First try the standard parsing
 	module, diags := tfconfig.LoadModule(path)
 	if diags.HasErrors() {
@@ -117,9 +117,13 @@ func parseTerraformLocalModuleSourceOpenTofu(path string) ([]string, error) {
 				continue
 			}
 			sourceMap[modulePathGlob] = true
+			if visited[modulePath] {
+				continue
+			}
+			visited[modulePath] = true
 
 			// find local module source recursively
-			subSources, err := parseTerraformLocalModuleSourceOpenTofu(modulePath)
+			subSources, err := parseTerraformLocalModuleSourceOpenTofu(modulePath, visited)
 			if err != nil {
 				return nil, err
 			}

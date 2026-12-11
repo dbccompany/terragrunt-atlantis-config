@@ -187,6 +187,18 @@ func TestGenerateCLIEngineIncludesReading(t *testing.T) {
 	runTest(t, "golden/engine_cli_includes.yaml", []string{"--engine", "cli", "--root", "../test_examples/multiple_includes"})
 }
 
+// The cli engine must watch local modules called from a unit's Terraform code,
+// like the library engine does: terragrunt find --reading does not report them.
+func TestGenerateCLIEngineNestedLocalModules(t *testing.T) {
+	terragruntCLIOrSkip(t)
+	runTest(t, "golden/engine_cli_local_tf_module.yaml", []string{"--engine", "cli", "--root", "../test_examples/local_tf_module_source"})
+}
+
+func TestGenerateCLIEngineNestedLocalModuleSource(t *testing.T) {
+	terragruntCLIOrSkip(t)
+	runTest(t, "golden/engine_cli_local_module_source_nested.yaml", []string{"--engine", "cli", "--root", "../test_examples/local_module_source_nested"})
+}
+
 func TestGenerateCLIEngineWorkspaceAndName(t *testing.T) {
 	terragruntCLIOrSkip(t)
 	runTest(t, "golden/engine_cli_workspace_name.yaml", []string{"--engine", "cli", "--create-workspace", "--create-project-name", "--root", "../test_examples/chained_dependencies"})

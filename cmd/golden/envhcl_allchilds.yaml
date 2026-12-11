@@ -239,6 +239,16 @@ projects:
     when_modified:
     - '*.hcl'
     - '*.tf*'
+    - ../../root.hcl
+    - ../../modules/app/*.tf*
+    - ../../modules/waf/*.tf*
+    - ../../modules/waf/rules/*.tf*
+  dir: local_module_source_nested/live/app
+- autoplan:
+    enabled: false
+    when_modified:
+    - '*.hcl'
+    - '*.tf*'
     - ../terragrunt.hcl
     - ../root-module/*.tf*
     - ../terraform-module/*.tf*
