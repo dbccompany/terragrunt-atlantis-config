@@ -5,6 +5,8 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -860,5 +862,77 @@ func TestWorkflowOrderPreservedVerbatim(t *testing.T) {
 	}
 	if norm(string(first)) != norm(string(second)) {
 		t.Errorf("second run mutated the file:\nfirst:\n%s\nsecond:\n%s", first, second)
+	}
+}
+
+// Regression test for a shared-include caching bug: units that share an
+// include chain whose locals use get_original_terragrunt_dir() must each
+// watch their OWN data.yaml — never another unit's — and the output must
+// not vary between runs or with --num-executors. Before the cache key
+// included the caller's original config path, the first unit to reach the
+// shared include leaked its data.yaml into every other unit, and which
+// unit that was changed from run to run.
+func TestSharedIncludeOriginalDirDepsDeterministic(t *testing.T) {
+	parse := func(t *testing.T, extra ...string) map[string][]string {
+		outputFile := filepath.Join(t.TempDir(), "atlantis.yaml")
+		args := append([]string{
+			"generate", "--engine", "library",
+			"--root", filepath.Join("..", "test_examples_issues", "shared_include_original_dir_deps"),
+			"--output", outputFile,
+		}, extra...)
+		rootCmd.SetArgs(args)
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("generate failed: %v", err)
+		}
+		raw, err := os.ReadFile(outputFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg struct {
+			Projects []struct {
+				Dir      string `json:"dir"`
+				Autoplan struct {
+					WhenModified []string `json:"when_modified"`
+				} `json:"autoplan"`
+			} `json:"projects"`
+		}
+		if err := yaml.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		got := map[string][]string{}
+		for _, p := range cfg.Projects {
+			watch := append([]string(nil), p.Autoplan.WhenModified...)
+			sort.Strings(watch)
+			got[p.Dir] = watch
+		}
+		return got
+	}
+
+	first := parse(t)
+	if len(first) != 4 {
+		t.Fatalf("want 4 projects, got %d: %v", len(first), first)
+	}
+	for _, u := range []string{"a", "b", "c", "d"} {
+		watch := first["units/"+u]
+		dataYamls := 0
+		for _, w := range watch {
+			if filepath.Base(filepath.FromSlash(w)) == "data.yaml" {
+				dataYamls++
+				if w != "data.yaml" {
+					t.Errorf("unit %s watches another unit's data.yaml: %q", u, w)
+				}
+			}
+		}
+		if dataYamls != 1 {
+			t.Errorf("unit %s watches %d data.yaml entries (want exactly its own)", u, dataYamls)
+		}
+	}
+
+	// Deterministic: same result on a second run and with --num-executors 1.
+	if !reflect.DeepEqual(first, parse(t)) {
+		t.Error("output changed between runs")
+	}
+	if !reflect.DeepEqual(first, parse(t, "--num-executors", "1")) {
+		t.Error("output changed with --num-executors 1")
 	}
 }
