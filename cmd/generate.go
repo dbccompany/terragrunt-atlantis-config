@@ -124,9 +124,15 @@ func sliceUnion(a, b []string) []string {
 
 // Parses the terragrunt config at `path` to find all modules it depends on
 func getDependencies(ctx *config.ParsingContext, path string) ([]string, error) {
-	res, err, _ := requestGroup.Do(path, func() (interface{}, error) {
+	// The same file can be evaluated from different caller contexts: a
+	// shared include's locals may use get_original_terragrunt_dir() (and
+	// friends), so its result depends on the caller. Cache and coalesce by
+	// path AND the caller's original config path — keying by path alone
+	// made the first caller's result leak into every other unit.
+	cacheKey := path + "|" + ctx.TerragruntOptions.OriginalTerragruntConfigPath
+	res, err, _ := requestGroup.Do(cacheKey, func() (interface{}, error) {
 		// Check if this path has already been computed
-		cachedResult, ok := getDependenciesCache.get(path)
+		cachedResult, ok := getDependenciesCache.get(cacheKey)
 		if ok {
 			return cachedResult.dependencies, cachedResult.err
 		}
@@ -135,11 +141,11 @@ func getDependencies(ctx *config.ParsingContext, path string) ([]string, error) 
 		// return nils to indicate we should skip this project
 		isParent, includes, err := parseModule(ctx, path)
 		if err != nil {
-			getDependenciesCache.set(path, getDependenciesOutput{nil, err})
+			getDependenciesCache.set(cacheKey, getDependenciesOutput{nil, err})
 			return nil, err
 		}
 		if isParent && ignoreParentTerragrunt {
-			getDependenciesCache.set(path, getDependenciesOutput{nil, nil})
+			getDependenciesCache.set(cacheKey, getDependenciesOutput{nil, nil})
 			return nil, nil
 		}
 
@@ -165,14 +171,14 @@ func getDependencies(ctx *config.ParsingContext, path string) ([]string, error) 
 			)
 		parsedConfig, err := config.PartialParseConfigFile(context.Background(), parseCtx, quietTerragruntLogger(), path, nil)
 		if err != nil {
-			getDependenciesCache.set(path, getDependenciesOutput{nil, err})
+			getDependenciesCache.set(cacheKey, getDependenciesOutput{nil, err})
 			return nil, err
 		}
 
 		// Parse out locals
 		locals, err := parseLocals(ctx, path, nil)
 		if err != nil {
-			getDependenciesCache.set(path, getDependenciesOutput{nil, err})
+			getDependenciesCache.set(cacheKey, getDependenciesOutput{nil, err})
 			return nil, err
 		}
 
@@ -297,7 +303,7 @@ func getDependencies(ctx *config.ParsingContext, path string) ([]string, error) 
 				if !filepath.IsAbs(childDep) {
 					childDepAbsPath, err = filepath.Abs(filepath.Join(depPath, "..", childDep))
 					if err != nil {
-						getDependenciesCache.set(path, getDependenciesOutput{nil, err})
+						getDependenciesCache.set(cacheKey, getDependenciesOutput{nil, err})
 						return nil, err
 					}
 				}
@@ -329,7 +335,7 @@ func getDependencies(ctx *config.ParsingContext, path string) ([]string, error) 
 			cascadedDeps = append(cascadedDeps, ls...)
 		}
 
-		getDependenciesCache.set(path, getDependenciesOutput{cascadedDeps, err})
+		getDependenciesCache.set(cacheKey, getDependenciesOutput{cascadedDeps, err})
 		return cascadedDeps, nil
 	})
 
