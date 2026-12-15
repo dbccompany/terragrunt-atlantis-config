@@ -57,7 +57,14 @@ jobs:
 
       - name: Install make
         if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y make
+        # make ships on the runner images; only reach for apt when it is
+        # missing, so a broken third-party apt mirror (e.g. packages.microsoft.com
+        # 403 on newer Ubuntu releases) cannot fail the build.
+        run: |
+          if ! command -v make >/dev/null 2>&1; then
+            sudo apt-get update || true
+            sudo apt-get install -y make
+          fi
 
       - name: Build binary
         run: make build

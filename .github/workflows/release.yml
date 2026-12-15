@@ -33,7 +33,12 @@ jobs:
         run: echo VERSION=${GITHUB_REF#refs/tags/v} >> $GITHUB_OUTPUT
 
       # build binaries for all supported environments
-      - run: sudo apt update && sudo apt install -y make
+      # make ships on the runner images; only reach for apt when missing
+      - run: |
+          if ! command -v make >/dev/null 2>&1; then
+            sudo apt-get update || true
+            sudo apt-get install -y make
+          fi
       - name: Build binaries
         run: make build-all
         env:
