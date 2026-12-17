@@ -661,6 +661,10 @@ func cliEngineProjects(components []cliComponent, root string) ([]AtlantisProjec
 			workflow = stackWorkflow
 		}
 
+		// --when-modified-exclude-paths applies to the fully assembled watch
+		// list (reported files, dependency dirs, stack sources included).
+		watch = filterWhenModifiedExcludes(dir, watch, whenModifiedExcludePaths)
+
 		// Sort for deterministic output: terragrunt's discovery order depends
 		// on the filesystem walk, which differs between OSes. A generator must
 		// emit byte-stable atlantis.yaml for a given commit.
