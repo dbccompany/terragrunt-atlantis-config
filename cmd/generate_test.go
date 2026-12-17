@@ -53,6 +53,7 @@ func resetForRun() error {
 	stackWorkflow = ""
 	stackDefinitionFile = ""
 	allowConfigCommandExecution = false
+	whenModifiedExcludePaths = []string{}
 	// Tests assert library-engine goldens; engine selection must not depend
 	// on whether a terragrunt binary happens to be on PATH.
 	engine = engineLibrary
@@ -935,4 +936,14 @@ func TestSharedIncludeOriginalDirDepsDeterministic(t *testing.T) {
 	if !reflect.DeepEqual(first, parse(t, "--num-executors", "1")) {
 		t.Error("output changed with --num-executors 1")
 	}
+}
+
+// --when-modified-exclude-paths drops matching repo-relative globs from each
+// project's when_modified (library engine).
+func TestWhenModifiedExcludeFlag(t *testing.T) {
+	runTest(t, filepath.Join("golden", "when_modified_exclude.yaml"), []string{
+		"--root",
+		filepath.Join("..", "test_examples", "when_modified_exclude"),
+		"--when-modified-exclude-paths", "_modules/**",
+	})
 }

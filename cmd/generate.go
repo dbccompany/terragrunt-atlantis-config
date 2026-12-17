@@ -429,6 +429,11 @@ func createProject(ctx context.Context, sourcePath string) (*AtlantisProject, er
 		terraformDistribution = locals.TerraformDistribution
 	}
 
+	// --when-modified-exclude-paths applies to the fully assembled watch list,
+	// including module sources, extra_atlantis_dependencies and parent files.
+	relativeDependencies = filterWhenModifiedExcludes(
+		filepath.ToSlash(relativeSourceDir), relativeDependencies, whenModifiedExcludePaths)
+
 	project := &AtlantisProject{
 		Dir:                   filepath.ToSlash(relativeSourceDir),
 		Workflow:              workflow,
@@ -582,6 +587,9 @@ func createHclProject(ctx context.Context, sourcePaths []string, workingDir stri
 		return nil, err
 	}
 
+	allWhenModified := filterWhenModifiedExcludes(
+		filepath.ToSlash(dir), append(childDependencies, projectHclDependencies...), whenModifiedExcludePaths)
+
 	project := &AtlantisProject{
 		Dir:                   filepath.ToSlash(dir),
 		Workflow:              workflow,
@@ -590,7 +598,7 @@ func createHclProject(ctx context.Context, sourcePaths []string, workingDir stri
 		ApplyRequirements:     applyRequirements,
 		Autoplan: AutoplanConfig{
 			Enabled:      resolvedAutoPlan,
-			WhenModified: uniqueStrings(append(childDependencies, projectHclDependencies...)),
+			WhenModified: uniqueStrings(allWhenModified),
 		},
 	}
 
@@ -1318,6 +1326,7 @@ var projectNameRegex = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
 var filterPaths []string
 var excludePaths []string
 var gitFilter string
+var whenModifiedExcludePaths []string
 var allowConfigCommandExecution bool
 var outputPath string
 var preserveWorkflows bool
@@ -1373,6 +1382,7 @@ func init() {
 	generateCmd.PersistentFlags().StringVar(&outputPath, "output", "", "Path of the file where configuration will be generated. Default is not to write to file")
 	generateCmd.PersistentFlags().StringSliceVar(&filterPaths, "filter", []string{}, "Comma-separated paths or glob expressions to the directories you want scope down the config for. Default is all files in root.")
 	generateCmd.PersistentFlags().StringSliceVar(&excludePaths, "exclude", []string{}, "Comma-separated paths or glob expressions to subtract from the discovered projects. Directories and everything beneath a matched directory are dropped.")
+	generateCmd.PersistentFlags().StringSliceVar(&whenModifiedExcludePaths, "when-modified-exclude-paths", []string{}, "Comma-separated repo-relative globs omitted from each project's autoplan when_modified (e.g. _modules/**). Unlike --exclude the projects are kept; only their watch entries are filtered. Broad globs can also remove a project's own triggers — use deliberately.")
 	generateCmd.PersistentFlags().BoolVar(&allowConfigCommandExecution, "allow-config-command-execution", false, "Allow command-executing config functions (run_cmd, sops_decrypt_file) during generation. Off by default.")
 	generateCmd.PersistentFlags().StringVar(&gitFilter, "filter-git", "", "Only include projects whose autoplan triggers were touched between the given git ref and HEAD (e.g. origin/main). Works with both engines.")
 	generateCmd.PersistentFlags().StringVar(&gitRoot, "root", pwd, "Path to the root directory of the git repo you want to build config for. Default is current dir")
