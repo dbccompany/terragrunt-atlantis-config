@@ -1,0 +1,3 @@
+module "waf" {
+  source = "../waf"
+}
