@@ -40,6 +40,7 @@ func resetForRun() error {
 	stackWorkflow = ""
 	disableWatchAncestorDependenciesRecursively = false
 	allowConfigCommandExecution = false
+	whenModifiedExcludePaths = []string{}
 	return nil
 }
 

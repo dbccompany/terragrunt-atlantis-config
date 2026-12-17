@@ -532,3 +532,14 @@ func TestGenerateCLIEngineAncestorDependencyNotAProject(t *testing.T) {
 		}
 	}
 }
+
+// --when-modified-exclude-paths drops matching repo-relative globs from each
+// project's when_modified (cli engine).
+func TestGenerateCLIEngineWhenModifiedExcludeFlag(t *testing.T) {
+	terragruntCLIOrSkip(t)
+	runTest(t, "golden/engine_cli_when_modified_exclude.yaml", []string{
+		"--engine", "cli",
+		"--root", "../test_examples/when_modified_exclude",
+		"--when-modified-exclude-paths", "_modules/**",
+	})
+}
