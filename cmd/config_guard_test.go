@@ -550,3 +550,6 @@ func TestCLIEngineIgnoresJSONCToolFiles(t *testing.T) {
 	}
 	assert.Contains(t, string(out), "dir: live/app")
 }
+
+// jsonc tolerance: tool files like .vscode/settings.json and tsconfig.json
+// use comments and trailing commas and must not fail generation.
