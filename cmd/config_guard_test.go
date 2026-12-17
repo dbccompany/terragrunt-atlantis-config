@@ -626,3 +626,62 @@ terraform {
 		runAllowed(t, "--engine", "cli")
 	})
 }
+
+// jsonc tolerance: tool files like .vscode/settings.json and tsconfig.json
+// use comments and trailing commas and must not fail generation.
+func TestGuardConfigTreeSkipsJSONCToolFiles(t *testing.T) {
+	root := t.TempDir()
+	writeFixtureFile(t, root, ".vscode/settings.json", `{
+  "editor.formatOnSave": true,
+}
+`)
+	writeFixtureFile(t, root, "tsconfig.json", `{
+  // a comment
+  "compilerOptions": {},
+}
+`)
+	assert.NoError(t, guardConfigTree(root))
+}
+
+// A terragrunt config hiding run_cmd behind jsonc syntax must still be
+// refused: the function check runs on the sanitized content.
+func TestGuardConfigTreeStillRefusesJSONCWithRunCmd(t *testing.T) {
+	root := t.TempDir()
+	writeFixtureFile(t, root, "live/app/terragrunt.hcl.json",
+		`{"locals": {"x": "${run_cmd(\"sh\", \"-c\", \"true\")}", // comment
+}, "terraform": {"source": "."}}`+"\n")
+	err := guardConfigTree(root)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "run_cmd")
+}
+
+// Regression test: a jsonc tool file anywhere in the checkout must not make
+// the cli engine refuse generation for every pull request.
+func TestCLIEngineIgnoresJSONCToolFiles(t *testing.T) {
+	terragruntCLIOrSkip(t)
+	if err := resetForRun(); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeFixtureFile(t, root, "live/app/terragrunt.hcl", `terraform {
+  source = "."
+}
+`)
+	writeFixtureFile(t, root, "live/app/main.tf", "")
+	writeFixtureFile(t, root, ".vscode/settings.json", `{
+  "editor.formatOnSave": true,
+}
+`)
+	outputFile := filepath.Join(t.TempDir(), "atlantis.yaml")
+	rootCmd.SetArgs([]string{
+		"generate", "--engine", "cli", "--root", root, "--filter", "live/", "--output", outputFile,
+	})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("generate failed: %v", err)
+	}
+	out, err := os.ReadFile(outputFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Contains(t, string(out), "dir: live/app")
+}

@@ -132,6 +132,111 @@ func pathWithin(scanRoot, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// stripJSONC removes // and /* */ comments from JSON so editor-style files
+// (tsconfig.json, .vscode/settings.json, ...) decode. Strings are respected:
+// comment markers inside strings are preserved verbatim.
+func stripJSONC(raw []byte) []byte {
+	out := make([]byte, 0, len(raw))
+	inString := false
+	escaped := false
+	lineComment := false
+	blockComment := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if lineComment {
+			if c == '\n' {
+				lineComment = false
+				out = append(out, c)
+			}
+			continue
+		}
+		if blockComment {
+			if c == '*' && i+1 < len(raw) && raw[i+1] == '/' {
+				blockComment = false
+				i++
+			}
+			continue
+		}
+		if inString {
+			out = append(out, c)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+			out = append(out, c)
+		case '/':
+			if i+1 < len(raw) && raw[i+1] == '/' {
+				lineComment = true
+				i++
+				continue
+			}
+			if i+1 < len(raw) && raw[i+1] == '*' {
+				blockComment = true
+				i++
+				continue
+			}
+			out = append(out, c)
+		default:
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// removeTrailingCommas drops a comma that is the last non-whitespace token
+// before } or ], outside strings.
+func removeTrailingCommas(raw []byte) []byte {
+	out := make([]byte, 0, len(raw))
+	inString := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inString {
+			out = append(out, c)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			out = append(out, c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\n' || raw[j] == '\r') {
+				j++
+			}
+			if j < len(raw) && (raw[j] == '}' || raw[j] == ']') {
+				continue // drop the trailing comma
+			}
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 // jsonConfigExecutesCommands reports whether any object key or string value
 // in a JSON config references a command-executing config function, and which
 // one. Keys and values are parsed as HCL templates — HCL evaluates both, and
@@ -140,7 +245,13 @@ func pathWithin(scanRoot, path string) bool {
 // reads fine) don't abort the decode; a file that does not decode at all is
 // refused, since HCL may still be able to read it.
 func jsonConfigExecutesCommands(raw []byte, path string) (string, string) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	// Tolerate jsonc (comments, trailing commas) like the tools that produce
+	// .vscode/settings.json and tsconfig.json, then decode with UseNumber so
+	// oversized numbers (which HCL JSON reads fine) don't abort the decode. A
+	// file that still does not decode is refused, since HCL may still be able
+	// to read it.
+	clean := removeTrailingCommas(stripJSONC(raw))
+	dec := json.NewDecoder(bytes.NewReader(clean))
 	dec.UseNumber()
 	var v any
 	if err := dec.Decode(&v); err != nil {
