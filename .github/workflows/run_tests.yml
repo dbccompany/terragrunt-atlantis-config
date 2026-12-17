@@ -59,4 +59,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/tgbin/$bin" || true
           echo "$RUNNER_TEMP/tgbin" >> "$GITHUB_PATH"
       - name: Run tests
-        run: go test -v -cover ./...
+        # The full suite (especially the CLI engine tests spawning terragrunt)
+# can approach Go's 10-minute default on slower runners; give it headroom
+# so slow-but-healthy runs don't flake.
+        run: go test -v -cover -timeout 25m ./...
