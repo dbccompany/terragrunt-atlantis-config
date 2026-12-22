@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,8 +96,8 @@ func guardConfigTree(root string) error {
 
 		// HCL parses regardless of file extension, so configs hidden behind
 		// odd names (common.tgconf, files in .tg/, ...) are still caught by
-		// the AST check. Files that are not HCL (docs, scripts) are skipped:
-		// terragrunt cannot evaluate them either. Function names cannot be
+		// the AST check. Files that are not HCL (docs, scripts) produce no
+		// matching expressions and are skipped. Function names cannot be
 		// escaped in HCL, so a raw prefilter is exact for non-JSON files.
 		suspected := ""
 		for name := range configExecFunctionNames {
@@ -108,14 +109,21 @@ func guardConfigTree(root string) error {
 		if suspected == "" {
 			return nil
 		}
-		file, diags := hclsyntax.ParseConfig([]byte(raw), path, hcl.InitialPos)
-		if diags.HasErrors() {
+		file, _ := hclsyntax.ParseConfig([]byte(raw), path, hcl.InitialPos)
+		if file == nil || file.Body == nil {
 			return nil
 		}
-		if called := hclBodyExecutesCommands(file.Body.(*hclsyntax.Body)); called != "" {
-			offender = path
-			reason = fmt.Sprintf("calls %q", called)
-			return errUnsafeConfigFunction
+		// Do not skip files with parse diagnostics. Terragrunt still
+		// evaluates the partial AST HCL recovers (for example a duplicate
+		// attribute or a syntax error later in the file), so the guard must
+		// inspect that same partial body or the call hides behind the
+		// diagnostic (GHSA-8qp8-wp3h-6c3h).
+		if body, ok := file.Body.(*hclsyntax.Body); ok {
+			if called := hclBodyExecutesCommands(body); called != "" {
+				offender = path
+				reason = fmt.Sprintf("calls %q", called)
+				return errUnsafeConfigFunction
+			}
 		}
 		return nil
 	})
@@ -244,6 +252,13 @@ func removeTrailingCommas(raw []byte) []byte {
 // would miss. Decoding uses UseNumber so oversized numbers (which HCL JSON
 // reads fine) don't abort the decode; a file that does not decode at all is
 // refused, since HCL may still be able to read it.
+//
+// The JSON is walked as a token stream rather than decoded into a map: a
+// map keeps only one value for duplicate keys (Go's encoding/json keeps the
+// last, HCL's JSON parser keeps the first), so a config could put run_cmd
+// under the first occurrence and a harmless value under the second. Every
+// string token — key or value — is checked, so no duplicate can hide a call
+// (GHSA-8qp8-wp3h-6c3h).
 func jsonConfigExecutesCommands(raw []byte, path string) (string, string) {
 	// Tolerate jsonc (comments, trailing commas) like the tools that produce
 	// .vscode/settings.json and tsconfig.json, then decode with UseNumber so
@@ -253,44 +268,46 @@ func jsonConfigExecutesCommands(raw []byte, path string) (string, string) {
 	clean := removeTrailingCommas(stripJSONC(raw))
 	dec := json.NewDecoder(bytes.NewReader(clean))
 	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return "", "cannot be decoded as JSON"
-	}
-	found := ""
-	var walk func(x any) bool
-	check := func(s string) bool {
+	sawToken := false
+	depth := 0
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", "cannot be decoded as JSON"
+		}
+		sawToken = true
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth < 0 {
+					return "", "cannot be decoded as JSON"
+				}
+			}
+			continue
+		}
+		s, ok := tok.(string)
+		if !ok {
+			continue
+		}
 		expr, diags := hclsyntax.ParseTemplate([]byte(s), path, hcl.InitialPos)
 		if diags.HasErrors() {
-			return false
+			continue
 		}
 		if name := exprExecutesCommands(expr); name != "" {
-			found = name
-			return true
+			return name, fmt.Sprintf("calls %q", name)
 		}
-		return false
 	}
-	walk = func(x any) bool {
-		switch t := x.(type) {
-		case string:
-			return check(t)
-		case map[string]any:
-			for k, v := range t {
-				if check(k) || walk(v) {
-					return true
-				}
-			}
-		case []any:
-			for _, e := range t {
-				if walk(e) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	if walk(v) {
-		return found, fmt.Sprintf("calls %q", found)
+	if !sawToken || depth != 0 {
+		// Preserve the fail-closed behaviour for empty, comment-only or
+		// truncated files (json.Decoder.Token reports io.EOF for a truncated
+		// object instead of an error, so track container depth).
+		return "", "cannot be decoded as JSON"
 	}
 	return "", ""
 }
