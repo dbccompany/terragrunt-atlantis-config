@@ -1,4 +1,5 @@
-// Security regression tests for GHSA-gwjr-g2cg-6f48 (CVE pending):
+// Security regression tests for GHSA-gwjr-g2cg-6f48 (CVE pending) and its
+// guard-bypass follow-up GHSA-8qp8-wp3h-6c3h:
 // `generate` must never execute commands from repository configs.
 //
 // Terragrunt evaluates `locals` in every config it parses, and its
