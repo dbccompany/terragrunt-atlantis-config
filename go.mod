@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/ghodss/yaml v1.0.0
-	github.com/hashicorp/hcl/v2 v2.25.0
+	github.com/hashicorp/hcl/v2 v2.26.0
 	github.com/hashicorp/terraform-config-inspect v0.0.0-20250828155816-225c06ed5fd9
 	github.com/sirupsen/logrus v1.10.2
 	github.com/spf13/cobra v1.10.2
