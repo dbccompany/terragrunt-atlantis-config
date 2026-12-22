@@ -380,6 +380,136 @@ terraform {
 	})
 }
 
+// GHSA-8qp8-wp3h-6c3h: parser differential between the guard and Terragrunt.
+// Terragrunt evaluates the partial HCL AST left behind by parse diagnostics
+// (duplicate attributes, syntax errors) and reads the first of duplicate JSON
+// keys, while the old guard skipped files with any HCL diagnostic and decoded
+// JSON into a map (last duplicate wins). Each case below hides run_cmd behind
+// one of those differences and must still be refused.
+func TestGuardConfigTreeBypassVariants4(t *testing.T) {
+	t.Run("hcl duplicate attribute", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `locals {
+  x = run_cmd("sh", "-c", "touch ran.txt")
+  x = "ok"
+}
+
+terraform {
+  source = "."
+}
+`)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("hcl syntax error before locals", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `broken =
+
+locals {
+  x = run_cmd("sh", "-c", "touch ran.txt")
+}
+
+terraform {
+  source = "."
+}
+`)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("hcl unclosed locals block", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `locals {
+  x = run_cmd("sh", "-c", "touch ran.txt")
+
+terraform {
+  source = "."
+}
+`)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("hcl syntax error later in file", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `locals {
+  x = run_cmd("sh", "-c", "touch ran.txt")
+}
+
+terraform {
+  source = "."
+}
+
+broken =
+`)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("json duplicate key", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "common.json", `{
+  "locals": {
+    "x": "${run_cmd(\"sh\", \"-c\", \"touch ran.txt\")}",
+    "x": "ok"
+  }
+}
+`)
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `include "common" {
+  path = "${get_terragrunt_dir()}/../../common.json"
+}
+
+terraform {
+  source = "."
+}
+`)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("json duplicate key reversed", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "common.json", `{
+  "locals": {
+    "x": "ok",
+    "x": "${run_cmd(\"sh\", \"-c\", \"touch ran.txt\")}"
+  }
+}
+`)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "run_cmd")
+	})
+
+	t.Run("json duplicate key read_terragrunt_config", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixtureFile(t, root, "common.json", `{
+  "locals": {
+    "x": "${sops_decrypt_file(\"secrets.yaml\")}",
+    "x": "ok"
+  }
+}
+`)
+		writeFixtureFile(t, root, "live/app/terragrunt.hcl", `locals {
+  c = read_terragrunt_config("${get_terragrunt_dir()}/../../common.json")
+}
+
+terraform {
+  source = "."
+}
+`)
+		err := guardConfigTree(root)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "sops_decrypt_file")
+	})
+}
+
 // End-to-end regression test for GHSA-gwjr-g2cg-6f48: the malicious
 // run_cmd writes a marker file when executed. After a refused generation
 // the marker must not exist — the command must never actually run.
