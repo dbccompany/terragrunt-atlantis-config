@@ -1,0 +1,36 @@
+automerge: false
+parallel_apply: true
+parallel_plan: true
+projects:
+- autoplan:
+    enabled: false
+    when_modified:
+    - '*.hcl'
+    - '*.tf*'
+    - ../../_envcommon/vpc.hcl
+    - ../../modules/app/*.tf*
+    - ../../modules/vpc/*.tf*
+    - ../../modules/waf/*.tf*
+    - ../vpc/**/*.hcl
+    - ../vpc/**/*.tf*
+  dir: live/app
+- autoplan:
+    enabled: false
+    when_modified:
+    - '*.hcl'
+    - '*.tf*'
+    - ../../modules/app/*.tf*
+    - ../../modules/db/*.tf*
+    - ../app/**/*.hcl
+    - ../app/**/*.tf*
+  dir: live/db
+- autoplan:
+    enabled: false
+    when_modified:
+    - '*.hcl'
+    - '*.tf*'
+    - ../../_envcommon/vpc.hcl
+    - ../../modules/vpc/*.tf*
+    - ../../modules/waf/*.tf*
+  dir: live/vpc
+version: 3
