@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -144,6 +145,60 @@ func TestStackLocalSourceDirs(t *testing.T) {
 	joined := strings.Join(dirs, ",")
 	if !strings.Contains(joined, "catalog/vpc") || !strings.Contains(joined, "catalog/mini-stack") {
 		t.Fatalf("unexpected source dirs: %v", dirs)
+	}
+}
+
+// Repo-root templated sources must feed when_modified too, and sources that
+// don't exist on disk must stay unwatched.
+func TestStackLocalSourceDirsRepoRootSources(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel string) {
+		t.Helper()
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(full, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(full, "terragrunt.hcl"), []byte("# probe\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{"catalog/vpc", "catalog/db", "env/shared"} {
+		mustWrite(dir)
+	}
+	stackFile := filepath.Join(root, "live/prod/terragrunt.stack.hcl")
+	if err := os.MkdirAll(filepath.Dir(stackFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	stack := `unit "vpc" {
+  source = "${get_repo_root()}/catalog/vpc"
+  path   = "vpc"
+}
+unit "db" {
+  source = "${get_path_to_repo_root()}/catalog/db"
+  path   = "db"
+}
+stack "missing" {
+  source = "nonexistent-on-purpose"
+  path   = "missing"
+}
+unit "ghost" {
+  source = "${get_repo_root()}/catalog/ghost"
+  path   = "ghost"
+}
+`
+	if err := os.WriteFile(stackFile, []byte(stack), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := stackLocalSourceDirs(stackFile, root)
+	want := []string{"catalog/vpc", "catalog/db"}
+	if len(got) != len(want) {
+		t.Fatalf("expected repo-root catalog sources %v, got %v", want, got)
+	}
+	for _, dir := range want {
+		if !strings.Contains(strings.Join(got, ","), dir) {
+			t.Fatalf("expected %v, got %v", want, got)
+		}
 	}
 }
 
