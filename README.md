@@ -151,6 +151,25 @@ If you specify `extra_atlantis_dependencies` in the parent Terragrunt module, th
 2. Absolute paths will work as they would in a child module, and the path in the output will be relative from the child module to the absolute path
 3. Relative paths, like the string `"foo.json"`, will be evaluated as relative to the Child module. This means that if you need something relative to the parent module, you should use something like `"${get_parent_terragrunt_dir()}/foo.json"`
 
+## Files a dependency reads outside its directory
+
+With `--engine=cli`, a unit watches more than its dependency's own directory. A dependency can
+read files elsewhere in the repo — shared includes, values files, and local Terraform modules
+(including modules those modules call) — and a change to any of them changes the dependency, so
+its dependents re-plan too:
+
+```
+_envcommon/vpc.hcl          # shared include
+modules/vpc/                # local module, may call further local modules
+live/vpc/terragrunt.hcl     # includes ../../_envcommon/vpc.hcl, sources ../../modules/vpc
+live/app/terragrunt.hcl     # dependency { config_path = "../vpc" }
+```
+
+Here `live/app` additionally watches `../../_envcommon/vpc.hcl` and `../../modules/vpc/*.tf*`.
+Module directories are watched as globs, so deleting or renaming a module file still triggers the
+dependents. Transitive dependencies get the same treatment with `--cascade-dependencies` (the
+default); with `--cascade-dependencies=false` only direct dependencies are propagated.
+
 ## Dependencies on an ancestor directory
 
 With `--engine=cli`, a `dependency` on another directory is watched through a recursive glob
@@ -166,15 +185,15 @@ workspace/config/job_b/terragrunt.hcl   # dependency { config_path = "../.." }
 
 Pass `--disable-watch-ancestor-dependencies-recursively` to watch such an ancestor
 non-recursively instead: only its own files (`<dep>/*.hcl`, `<dep>/*.tf*`), plus any file the
-ancestor itself reads from beneath its directory (for example a `config/common.hcl` loaded with
-`read_terragrunt_config`). A change to `workspace/` still plans `job_a` and `job_b`, but a change
-to `job_a` no longer plans `job_b`. Dependencies on unrelated or descendant directories are not
-affected.
+ancestor itself reads (for example a `config/common.hcl` loaded with `read_terragrunt_config`,
+or a shared include outside its directory). A change to `workspace/` still plans `job_a` and
+`job_b`, but a change to `job_a` no longer plans `job_b`. Dependencies on unrelated or descendant
+directories are not affected.
 
-Only the files that `terragrunt find --reading` reports the ancestor as reading are propagated this
-way. Files beneath the ancestor that Terragrunt does not report as read (for example a local module
-called from the ancestor's `.tf` files, or a file read with `file()`) no longer trigger the
-ancestor's dependents when the flag is set.
+Only the files that `terragrunt find --reading` reports the ancestor as reading, plus local
+modules called from its Terraform code, are propagated this way. Files that Terragrunt does not
+report as read and that are not local module sources (for example a file read with `file()`) no
+longer trigger the ancestor's dependents when the flag is set.
 
 Units **outside** the ancestor that depend on it (or, with `--cascade-dependencies`, on one of its
 children) still watch its full subtree, with or without the flag.

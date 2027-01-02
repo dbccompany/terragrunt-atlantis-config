@@ -199,6 +199,56 @@ func TestGenerateCLIEngineNestedLocalModuleSource(t *testing.T) {
 	runTest(t, "golden/engine_cli_local_module_source_nested.yaml", []string{"--engine", "cli", "--root", "../test_examples/local_module_source_nested"})
 }
 
+// Issue #125: a dependency reads files outside its own directory (shared
+// includes, local modules) and calls nested local modules. A change to any of
+// those changes the dependency, so its dependents must watch them too;
+// transitive dependents follow --cascade-dependencies.
+func TestGenerateCLIEngineDependencyExternalReads(t *testing.T) {
+	terragruntCLIOrSkip(t)
+	runTest(t, "golden/engine_cli_dependency_external_reads.yaml", []string{"--engine", "cli", "--root", "../test_examples_issues/dependency_external_reads"})
+}
+
+func TestGenerateCLIEngineDependencyExternalReadsNoCascade(t *testing.T) {
+	terragruntCLIOrSkip(t)
+	runTest(t, "golden/engine_cli_dependency_external_reads_no_cascade.yaml", []string{"--engine", "cli", "--cascade-dependencies=false", "--root", "../test_examples_issues/dependency_external_reads"})
+}
+
+// --when-modified-exclude-paths filters the dependency reading/module entries
+// too, since it applies to the fully assembled watch list.
+func TestGenerateCLIEngineDependencyExternalReadsExcludePaths(t *testing.T) {
+	terragruntCLIOrSkip(t)
+	runTest(t, "golden/engine_cli_dependency_external_reads_exclude.yaml", []string{
+		"--engine", "cli",
+		"--root", "../test_examples_issues/dependency_external_reads",
+		"--when-modified-exclude-paths", "_envcommon/**,modules/waf/**",
+	})
+}
+
+// The issue #125 invariant, asserted semantically rather than with goldens:
+// changing a file a dependency reads outside its directory plans the
+// dependency and its dependents. With --cascade-dependencies=false the
+// transitive dependent keeps watching only its direct dependency.
+func TestGenerateCLIEngineDependencyExternalReadsInvariant(t *testing.T) {
+	terragruntCLIOrSkip(t)
+
+	const fixture = "dependency_external_reads"
+	all := map[string]bool{"live/vpc": true, "live/app": true, "live/db": true}
+	for name, changed := range map[string]string{
+		"shared include the dependency reads": "_envcommon/vpc.hcl",
+		"module the dependency sources":       "modules/vpc/main.tf",
+		"nested module of that module":        "modules/waf/main.tf",
+	} {
+		if got := ancestorTouched(t, fixture, nil, changed); !reflect.DeepEqual(got, all) {
+			t.Fatalf("%s: want all of %v planned, got %v", name, all, got)
+		}
+	}
+
+	direct := map[string]bool{"live/vpc": true, "live/app": true}
+	if got := ancestorTouched(t, fixture, []string{"--cascade-dependencies=false"}, "_envcommon/vpc.hcl"); !reflect.DeepEqual(got, direct) {
+		t.Fatalf("no cascade: want %v planned, got %v", direct, got)
+	}
+}
+
 func TestGenerateCLIEngineWorkspaceAndName(t *testing.T) {
 	terragruntCLIOrSkip(t)
 	runTest(t, "golden/engine_cli_workspace_name.yaml", []string{"--engine", "cli", "--create-workspace", "--create-project-name", "--root", "../test_examples/chained_dependencies"})
@@ -386,29 +436,74 @@ func TestDependencyWatchDirs(t *testing.T) {
 			"live/ws/terragrunt.hcl",     // own-dir hcl: covered by ../../*.hcl
 			"live/ws/config/common.hcl",  // read from beneath the ancestor
 			"live/ws/config/job/in.json", // read from beneath, next to the dependent
-			"live/root.hcl",              // outside the ancestor: not propagated
+			"live/root.hcl",              // outside the ancestor: propagated
+			"modules/ws/main.tf",         // outside: watched through its directory
+		},
+		"live/net/vpc": {
+			"live/net/vpc/terragrunt.hcl", // inside: covered by the dependency globs
+			"live/net/vpc/sub/extra.hcl",  // inside subtree: covered too
+			"_envcommon/vpc.hcl",          // outside: exact watch
+			"modules/vpc/main.tf",         // outside: directory glob
 		},
 	}
+	nested := map[string][]string{
+		// Entries are relative to the dependency's own directory.
+		"live/ws":      {"../../modules/ws/nested/*.tf*", "shared/mod/*.tf*"},
+		"live/net/vpc": {"../../../modules/vpc/waf/*.tf*", "sub/mod/*.tf*"},
+	}
 
-	got := dependencyWatchDirs("live/ws/config/job", deps, false, reading)
+	got := dependencyWatchDirs("live/ws/config/job", deps, false, reading, nested)
 	want := []string{
 		"../../*.hcl", "../../*.tf*",
-		"../common.hcl", "in.json",
+		"../common.hcl", "in.json", "../../../root.hcl", "../../../../modules/ws/*.tf*",
+		// Non-recursive ancestor: nested modules inside its subtree are not
+		// covered by the own-dir globs, so they are watched too.
+		"../../../../modules/ws/nested/*.tf*", "../../shared/mod/*.tf*",
 		"../../../net/vpc/**/*.hcl", "../../../net/vpc/**/*.tf*",
+		"../../../../_envcommon/vpc.hcl", "../../../../modules/vpc/*.tf*",
+		// Recursive dependency: a nested module inside its subtree is already
+		// covered by the ** globs.
+		"../../../../modules/vpc/waf/*.tf*",
 		"nested/**/*.hcl", "nested/**/*.tf*",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("non-recursive ancestors: want %v, got %v", want, got)
 	}
 
-	got = dependencyWatchDirs("live/ws/config/job", deps, true, reading)
+	got = dependencyWatchDirs("live/ws/config/job", deps, true, reading, nested)
 	want = []string{
 		"../../**/*.hcl", "../../**/*.tf*",
+		"../../../root.hcl", "../../../../modules/ws/*.tf*",
+		"../../../../modules/ws/nested/*.tf*",
 		"../../../net/vpc/**/*.hcl", "../../../net/vpc/**/*.tf*",
+		"../../../../_envcommon/vpc.hcl", "../../../../modules/vpc/*.tf*",
+		"../../../../modules/vpc/waf/*.tf*",
 		"nested/**/*.hcl", "nested/**/*.tf*",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("recursive ancestors: want %v, got %v", want, got)
+	}
+}
+
+func TestPathWithinDir(t *testing.T) {
+	cases := []struct {
+		dir, path string
+		want      bool
+	}{
+		{"live/ws", "live/ws", true},
+		{"live/ws", "live/ws/terragrunt.hcl", true},
+		{"live/ws", "live/ws/config/common.hcl", true},
+		{"live/ws", "live/root.hcl", false},
+		{"live/ws", "live/ws2/terragrunt.hcl", false},
+		{"live/ws", "modules/ws/main.tf", false},
+		{".", "live/ws/terragrunt.hcl", true},
+		{"live/ws", ".", false},
+		{"live/net/vpc", "live/net/vpc/sub/mod/*.tf*", true},
+	}
+	for _, c := range cases {
+		if got := pathWithinDir(c.dir, c.path); got != c.want {
+			t.Errorf("pathWithinDir(%q, %q) = %v, want %v", c.dir, c.path, got, c.want)
+		}
 	}
 }
 

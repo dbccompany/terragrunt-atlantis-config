@@ -440,7 +440,12 @@ func watchEntryForPath(componentDir, filePath string) string {
 }
 
 // dependencyWatchDirs renders dependency directories as when_modified globs
-// relative to the component's directory.
+// relative to the component's directory, plus the files each dependency reads
+// outside its own directory and the local modules its Terraform code calls.
+// A change to a shared include or a local module changes the dependency just
+// as much as a change to the dependency's own terragrunt.hcl, so its
+// dependents must re-plan too (reading/nestedModules keyed by component
+// path; nestedModules entries are relative to the dependency's directory).
 //
 // A dependency that is an ancestor of the component (a unit whose directory
 // also holds its dependents, e.g. a workspace unit with its child units under
@@ -450,30 +455,78 @@ func watchEntryForPath(componentDir, filePath string) string {
 // non-recursively: its subtree is made of other projects with their own
 // triggers, and a recursive glob would make every dependent re-plan whenever
 // any sibling changes. The files the ancestor itself reads from beneath its
-// directory (reading, keyed by component path) are still watched, since a
-// change to them changes the ancestor.
-func dependencyWatchDirs(componentDir string, deps []string, recursiveAncestors bool, reading map[string][]string) []string {
+// directory are still watched, since a change to them changes the ancestor.
+func dependencyWatchDirs(componentDir string, deps []string, recursiveAncestors bool, reading map[string][]string, nestedModules map[string][]string) []string {
 	watch := []string{}
 	for _, dep := range deps {
 		relDir := watchEntryForPath(componentDir, dep)
+		recursiveDep := true
 		if !recursiveAncestors && isAncestorDir(dep, componentDir) {
+			recursiveDep = false
 			watch = append(watch, relDir+"/*.hcl", relDir+"/*.tf*")
 			watch = append(watch, ancestorReadingWatch(componentDir, dep, reading[dep])...)
-			continue
+		} else {
+			watch = append(watch, relDir+"/**/*.hcl", relDir+"/**/*.tf*")
+			watch = append(watch, dependencyReadingWatch(componentDir, dep, reading[dep])...)
 		}
-		watch = append(watch, relDir+"/**/*.hcl", relDir+"/**/*.tf*")
+		watch = append(watch, dependencyNestedModuleWatch(componentDir, dep, nestedModules[dep], recursiveDep)...)
 	}
 	return watch
 }
 
-// ancestorReadingWatch renders the files an ancestor dependency reads from
-// beneath its own directory as exact when_modified entries relative to the
-// component's directory. Files directly in the ancestor directory are skipped
-// when the ancestor's non-recursive *.hcl / *.tf* globs already cover them.
+// dependencyReadingWatch renders the files a dependency reads from OUTSIDE
+// its own subtree as when_modified entries relative to the component's
+// directory (shared includes, values files, local module sources). Files
+// inside the subtree are already covered by the recursive dependency globs.
+// Terraform files are watched through their directory (see moduleDirGlob), so
+// a pull request that only deletes or renames a module file still plans the
+// dependents even though the regenerated reading list no longer names it.
+func dependencyReadingWatch(componentDir, dep string, reading []string) []string {
+	watch := []string{}
+	for _, file := range reading {
+		if pathWithinDir(dep, file) {
+			continue
+		}
+		entry := watchEntryForPath(componentDir, file)
+		if glob := moduleDirGlob(entry); glob != "" {
+			entry = glob
+		}
+		watch = append(watch, entry)
+	}
+	return watch
+}
+
+// dependencyNestedModuleWatch rebases a dependency's nested local module
+// globs (recorded relative to the dependency's directory) onto the
+// component's directory. Entries inside the dependency's subtree are dropped
+// when that subtree is already watched recursively.
+func dependencyNestedModuleWatch(componentDir, dep string, globs []string, recursiveDep bool) []string {
+	watch := []string{}
+	for _, g := range globs {
+		rooted := filepath.Join(dep, g)
+		if recursiveDep && pathWithinDir(dep, rooted) {
+			continue
+		}
+		watch = append(watch, watchEntryForPath(componentDir, rooted))
+	}
+	return watch
+}
+
+// ancestorReadingWatch renders the files an ancestor dependency reads as
+// when_modified entries relative to the component's directory. Files directly
+// in the ancestor directory are skipped when the ancestor's non-recursive
+// *.hcl / *.tf* globs already cover them; files outside the ancestor (shared
+// includes, local modules) are watched too, Terraform files through their
+// directory (see moduleDirGlob).
 func ancestorReadingWatch(componentDir, ancestor string, reading []string) []string {
 	watch := []string{}
 	for _, file := range reading {
-		if !isAncestorDir(ancestor, file) {
+		entry := watchEntryForPath(componentDir, file)
+		if !pathWithinDir(ancestor, file) {
+			if glob := moduleDirGlob(entry); glob != "" {
+				entry = glob
+			}
+			watch = append(watch, entry)
 			continue
 		}
 		if filepath.Clean(filepath.Dir(file)) == filepath.Clean(ancestor) {
@@ -485,9 +538,20 @@ func ancestorReadingWatch(componentDir, ancestor string, reading []string) []str
 				continue
 			}
 		}
-		watch = append(watch, watchEntryForPath(componentDir, file))
+		watch = append(watch, entry)
 	}
 	return watch
+}
+
+// pathWithinDir reports whether path is dir itself or beneath it. Both are
+// relative to the discovery root; path may end in a glob. Unlike
+// isAncestorDir this is true for dir == path.
+func pathWithinDir(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // isAncestorDir reports whether ancestor is a proper parent directory of
@@ -564,8 +628,13 @@ func cliEngineProjects(components []cliComponent, root string) ([]AtlantisProjec
 	// units): a dependency that is not itself a project still changes when a
 	// file it reads changes, so its dependents must watch that file.
 	readingByPath := make(map[string][]string, len(components))
+	nestedModulesByPath := make(map[string][]string, len(components))
 	for _, c := range components {
 		readingByPath[c.Path] = c.Reading
+		// Same for local modules called from the component's Terraform code:
+		// a dependency's nested modules change the dependency, so dependents
+		// watch them too (entries relative to the component's directory).
+		nestedModulesByPath[c.Path] = nestedLocalModuleWatch(root, c)
 	}
 
 	// Same skip-parents default as the library engine: configs with no
@@ -676,9 +745,9 @@ func cliEngineProjects(components []cliComponent, root string) ([]AtlantisProjec
 		}
 
 		watch := componentWatchFiles(c, c.Path)
-		watch = append(watch, nestedLocalModuleWatch(root, c)...)
+		watch = append(watch, nestedModulesByPath[c.Path]...)
 		if !ignoreDependencyBlocks {
-			watch = append(watch, dependencyWatchDirs(c.Path, depGraph[c.Path], !disableWatchAncestorDependenciesRecursively, readingByPath)...)
+			watch = append(watch, dependencyWatchDirs(c.Path, depGraph[c.Path], !disableWatchAncestorDependenciesRecursively, readingByPath, nestedModulesByPath)...)
 		}
 		if c.Type == "stack" {
 			// The CLI does not report edges from a stack to the unit sources
